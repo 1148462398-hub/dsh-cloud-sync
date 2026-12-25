@@ -23,9 +23,9 @@ import zlib from 'node:zlib'
 import fsSync from 'node:fs'
 import {
   buildSnapshot, buildImportSeed, normalizeCloudUrl, cloudRequest, sanitizeIncomingSnapshot,
-  fingerprintOf, SYNC_PROTOCOL_VERSION,
+  fingerprintOf, SYNC_PROTOCOL_VERSION, isSyncableSnapshot, isSyncableSummary,
 } from './src/core.js'
-import { discoverWorkbuddySite, createWorkbuddyStore } from './src/workbuddy.js'
+import { discoverWorkbuddySite, createWorkbuddyStore, normalizeSourceHost } from './src/workbuddy.js'
 
 export const name = 'dsh-cloud-sync'
 
@@ -34,9 +34,18 @@ const CONFIG_FILE_NAME = 'config.json'
 const CONNECT_TIMEOUT_MS = 8000
 
 function safeMessage(error) { return error instanceof Error ? error.message : String(error) }
+function sessionIdentity(session) { return `${normalizeSourceHost(session?.sourceHost)}\u0000${String(session?.id ?? '')}` }
+/** 本地工作区目录名：取上传会话的电脑名，替换 Windows 非法路径字符。 */
+function hostWorkspaceDirName(host) {
+  let name = normalizeSourceHost(host).replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').replace(/[. ]+$/g, '').trim()
+  if (!name || name === '.' || name === '..') name = 'unknown-computer'
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(name)) name = `_${name}`
+  return name.slice(0, 80)
+}
 
 /** 自建 cloud-server.mjs 的存储适配器（与 WorkBuddy 适配器同接口）。 */
 function createServerStore(baseUrl, token, timeoutMs) {
+  const withHost = (pathName, host) => host ? `${pathName}${pathName.includes('?') ? '&' : '?'}host=${encodeURIComponent(normalizeSourceHost(host))}` : pathName
   return {
     kind: 'server', endpoint: baseUrl,
     async check() {
@@ -52,8 +61,8 @@ function createServerStore(baseUrl, token, timeoutMs) {
       if (!r.ok) return r
       return { ok: true, latencyMs: r.latencyMs, sessions: r.data.sessions ?? [] }
     },
-    async get(id) {
-      const r = await cloudRequest(baseUrl, `/api/v1/sessions/${encodeURIComponent(id)}`, { token, timeoutMs })
+    async get(id, host) {
+      const r = await cloudRequest(baseUrl, withHost(`/api/v1/sessions/${encodeURIComponent(id)}`, host), { token, timeoutMs })
       if (!r.ok) return r
       return { ok: true, session: r.data.session }
     },
@@ -62,8 +71,8 @@ function createServerStore(baseUrl, token, timeoutMs) {
       if (!r.ok) return r
       return { ok: true, id, fp: r.data?.fp ?? snap.fp, latencyMs: r.latencyMs }
     },
-    async remove(id) {
-      const r = await cloudRequest(baseUrl, `/api/v1/sessions/${encodeURIComponent(id)}`, { method: 'DELETE', token, timeoutMs })
+    async remove(id, host) {
+      const r = await cloudRequest(baseUrl, withHost(`/api/v1/sessions/${encodeURIComponent(id)}`, host), { method: 'DELETE', token, timeoutMs })
       return r.ok ? { ok: true, id } : r
     },
   }
@@ -108,7 +117,11 @@ export function apply(ctx, config = {}) {
   const timeoutMs = Number.isFinite(config.requestTimeoutMs) && config.requestTimeoutMs > 0 ? config.requestTimeoutMs : 20000
   const debounceMs = Number.isFinite(config.debounceMs) && config.debounceMs >= 0 ? config.debounceMs : 800
   const reconcileMs = Number.isFinite(config.reconcileMs) && config.reconcileMs > 0 ? config.reconcileMs : 60000
+  const deleteGraceMs = Number.isFinite(config.deleteGraceMs) && config.deleteGraceMs >= 0 ? config.deleteGraceMs : 1500
   const hostName = (process.env.COMPUTERNAME || os.hostname() || 'unknown-host').slice(0, 80)
+  const workspaceRoot = typeof config.workspaceRoot === 'string' && config.workspaceRoot.trim() && path.isAbsolute(config.workspaceRoot.trim())
+    ? path.resolve(config.workspaceRoot.trim())
+    : path.join(os.homedir(), 'Documents', 'DSH-Workspaces')
 
   // ───────────────────────── 配置 ─────────────────────────
   let state = { cloudUrl: '', token: '', deviceName: hostName }
@@ -127,6 +140,54 @@ export function apply(ctx, config = {}) {
     await fsp.writeFile(tmp, JSON.stringify({ version: 1, ...state }, null, 2), { encoding: 'utf8', mode: 0o600 })
     await fsp.rename(tmp, configPath)
     try { await fsp.chmod(configPath, 0o600) } catch { /* Windows 上可能不支持，忽略 */ }
+  }
+
+  // ───────────────────────── 本机已上传会话的归属记录（用于本地删除→云端删除） ─────────────────────────
+  // 只记录本机真实上传成功的 (云地址, 本机名, 会话 id)。其它电脑的云记录永远不会因本机缺文件而被删。
+  const ownershipPath = path.join(dataDir, 'ownership.json')
+  let ownership = { version: 1, targets: {} }
+  try {
+    const raw = JSON.parse(fsSync.readFileSync(ownershipPath, 'utf8'))
+    if (raw && raw.version === 1 && raw.targets && typeof raw.targets === 'object') ownership = raw
+  } catch { /* 首次运行无归属记录 */ }
+  let ownershipTimer = null
+  let ownershipChain = Promise.resolve()
+  function ownedIds(cloudUrl, host, create = false) {
+    if (!cloudUrl) return null
+    let target = ownership.targets[cloudUrl]
+    if (!target) { if (!create) return null; ownership.targets[cloudUrl] = target = { hosts: {} } }
+    let ids = target.hosts[host]
+    if (!ids) { if (!create) return null; target.hosts[host] = ids = [] }
+    return ids
+  }
+  async function saveOwnership() {
+    if (ownershipTimer) { clearTimeout(ownershipTimer); ownershipTimer = null }
+    const payload = JSON.stringify(ownership, null, 2)
+    const run = async () => {
+      await fsp.mkdir(dataDir, { recursive: true })
+      const tmp = `${ownershipPath}.${process.pid}.${Date.now()}.tmp`
+      await fsp.writeFile(tmp, payload, 'utf8')
+      await fsp.rename(tmp, ownershipPath)
+    }
+    ownershipChain = ownershipChain.catch(() => {}).then(run)
+    return await ownershipChain
+  }
+  function scheduleOwnershipSave() {
+    if (ownershipTimer) return
+    ownershipTimer = setTimeout(() => { ownershipTimer = null; void saveOwnership().catch(() => {}) }, 150)
+    ownershipTimer.unref?.()
+  }
+  function rememberOwned(cloudUrl, host, id) {
+    const ids = ownedIds(cloudUrl, host, true)
+    if (!ids || ids.includes(id)) return
+    ids.push(id)
+    scheduleOwnershipSave()
+  }
+  function forgetOwned(cloudUrl, host, id) {
+    const ids = ownedIds(cloudUrl, host)
+    if (!ids) return
+    const at = ids.indexOf(id)
+    if (at >= 0) { ids.splice(at, 1); scheduleOwnershipSave() }
   }
 
   // ───────────────────────── 云端适配器（按当前地址缓存） ─────────────────────────
@@ -166,6 +227,7 @@ export function apply(ctx, config = {}) {
   const sync = {
     phase: state.cloudUrl ? 'idle' : 'unconfigured', // unconfigured | idle | syncing | online | offline
     lastAttemptAt: 0, lastSuccessAt: 0, lastError: '',
+    lastDeletedAt: 0,
     pendingCount: 0, cloudSummary: { total: 0, archived: 0, unarchived: 0 }, latencyMs: 0,
   }
   const pushedFp = new Map()
@@ -182,8 +244,15 @@ export function apply(ctx, config = {}) {
   function configured() { return !!(state.cloudUrl && normalizeCloudUrl(state.cloudUrl).ok) }
   function cloudSummaryFromList(sessions) {
     let archived = 0, unarchived = 0
-    for (const s of sessions) { if (s.archived) archived += 1; else unarchived += 1 }
-    return { total: sessions.length, archived, unarchived }
+    const byHost = {}
+    for (const s of (sessions ?? []).filter(isSyncableSummary)) {
+      if (s.archived) archived += 1; else unarchived += 1
+      const host = normalizeSourceHost(s.sourceHost)
+      if (!byHost[host]) byHost[host] = { host, total: 0, archived: 0, unarchived: 0 }
+      byHost[host].total += 1
+      if (s.archived) byHost[host].archived += 1; else byHost[host].unarchived += 1
+    }
+    return { total: sessions.length, archived, unarchived, hosts: Object.values(byHost).sort((a, b) => a.host.localeCompare(b.host)) }
   }
   function markSyncFailed(result) {
     sync.phase = 'offline'; sync.lastError = result.error || '云端不可用'; sync.latencyMs = result.latencyMs || 0
@@ -232,6 +301,7 @@ export function apply(ctx, config = {}) {
     const out = new Map()
     const archived = archivedSet()
     const persistence = ctx.get('sessionPersistence')
+    let persistenceListComplete = !!(persistence && typeof persistence.list === 'function')
     const live = ctx.get('sessions')?.list?.() ?? []
     const liveById = new Map()
     for (const s of live) { const id = s?.id ?? s?.header?.id; if (id) liveById.set(id, s) }
@@ -243,7 +313,7 @@ export function apply(ctx, config = {}) {
           if (!h?.id) continue
           out.set(h.id, { id: h.id, header: h, live: liveById.get(h.id), location: snap.location?.path, persisted: true })
         }
-      } catch (error) { log(`sessionPersistence.list 失败：${safeMessage(error)}`) }
+      } catch (error) { persistenceListComplete = false; log(`sessionPersistence.list 失败：${safeMessage(error)}`) }
     }
     for (const [id, s] of liveById) {
       if (!out.has(id)) out.set(id, { id, header: headerOf(s), live: s, persisted: false })
@@ -273,6 +343,8 @@ export function apply(ctx, config = {}) {
       if (!snap) continue
       info.push({ id, snap, archived: archived.has(id), title: snap.title, updatedAt: snap.updatedAt, messageCount: snap.messageCount, fp: snap.fp })
     }
+    // 非枚举属性：只有本地持久层完整列出来时，才允许把“缺失”当成本地已删除。
+    Object.defineProperty(info, 'complete', { value: persistenceListComplete, enumerable: false })
     return info
   }
 
@@ -309,6 +381,7 @@ export function apply(ctx, config = {}) {
         if (pushedFp.get(id) === snap.fp && pushedArchived.get(id) === snap.archived) { dirty.delete(id); return true }
         const res = await st.store.put(id, snap)
         if (!res.ok) { markSyncFailed(res); lastErrors.set(id, res.error); dirty.add(id); return false }
+        rememberOwned(state.cloudUrl, snap.sourceHost, id)
         pushedFp.set(id, snap.fp); pushedArchived.set(id, snap.archived); dirty.delete(id); lastErrors.delete(id)
         sync.lastSuccessAt = Date.now(); sync.latencyMs = res.latencyMs || 0
         if (sync.lastError === '') sync.phase = 'online'
@@ -324,10 +397,54 @@ export function apply(ctx, config = {}) {
   async function pushOneNow(id, snap, st) {
     const res = await st.store.put(id, snap)
     if (!res.ok) { markSyncFailed(res); lastErrors.set(id, res.error); dirty.add(id); return false }
+    rememberOwned(state.cloudUrl, snap.sourceHost, id)
     pushedFp.set(id, snap.fp); pushedArchived.set(id, snap.archived); dirty.delete(id); lastErrors.delete(id)
     sync.lastSuccessAt = Date.now(); sync.latencyMs = res.latencyMs || 0
     if (sync.lastError === '') sync.phase = 'online'
     return true
+  }
+
+  /**
+   * 本地删除 → 云端删除：只处理当前云地址 + 当前本机名下曾成功上传的会话。
+   * 先等 deleteGraceMs 再完整重读一次本地持久层确认仍不存在，避免临时不可读误删。
+   */
+  async function reconcileDeletedSessions(locals, st) {
+    const cloudUrl = state.cloudUrl
+    const host = state.deviceName
+    const owned = ownedIds(cloudUrl, host)
+    if (!owned || owned.length === 0) return { deletedIds: [], failed: [] }
+    if (locals.complete === false) return { deletedIds: [], failed: [], skipped: 'local-list-incomplete' }
+    const localIds = new Set(locals.map(l => l.id))
+    const missing = owned.filter(id => !localIds.has(id))
+    if (missing.length === 0) return { deletedIds: [], failed: [] }
+    if (deleteGraceMs > 0) await new Promise(resolve => setTimeout(resolve, deleteGraceMs))
+    if (disposed) return { deletedIds: [], failed: [] }
+    const again = await listLocalSessions()
+    if (again.complete === false) return { deletedIds: [], failed: [], skipped: 'local-list-incomplete' }
+    const stillThere = new Set(again.map(l => l.id))
+    const stillMissing = missing.filter(id => !stillThere.has(id))
+    const deletedIds = []
+    const failed = []
+    for (const id of stillMissing) {
+      try {
+        const res = await st.store.remove(id, host)
+        if (res && res.ok) {
+          forgetOwned(cloudUrl, host, id)
+          deletedIds.push(id)
+          log(`本地会话 ${id} 已删除，已同步删除 ${host} 在云端的副本`)
+        } else {
+          failed.push(id)
+          log(`本地会话 ${id} 已删除，但云端删除失败：${res?.error || 'unknown error'}`)
+        }
+      } catch (error) {
+        failed.push(id)
+        log(`本地会话 ${id} 已删除，但云端删除异常：${safeMessage(error)}`)
+      }
+    }
+    if (deletedIds.length > 0) {
+      try { await saveOwnership() } catch (error) { log(`保存删除后的归属记录失败：${safeMessage(error)}`) }
+    }
+    return { deletedIds, failed }
   }
 
   /** 全量核对：把本机所有会话中云端缺少或指纹不同的补传上去；期间收到的新事件会在本轮结束后自动再跑一轮。 */
@@ -344,7 +461,7 @@ export function apply(ctx, config = {}) {
       const listRes = await st.store.list()
       const cloudById = new Map()
       if (!listRes.ok) markSyncFailed(listRes)
-      else for (const s of listRes.data?.sessions ?? listRes.sessions ?? []) cloudById.set(s.id, s)
+      else for (const s of listRes.data?.sessions ?? listRes.sessions ?? []) cloudById.set(sessionIdentity(s), s)
 
       const locals = await listLocalSessions()
       const localIds = new Set(locals.map(l => l.id))
@@ -352,22 +469,31 @@ export function apply(ctx, config = {}) {
       let attempted = 0, failed = 0
       for (const item of locals) {
         if (disposed) return
-        const remote = cloudById.get(item.id)
+        const remote = cloudById.get(sessionIdentity(item.snap))
         const sameAsPushed = pushedFp.get(item.id) === item.snap.fp && pushedArchived.get(item.id) === item.snap.archived
-        const remoteMatches = !!remote && remote.fp === item.snap.fp && !!remote.archived === item.snap.archived
+        // 旧版未按电脑名分区的记录（storageLayout=legacy）即使内容相同也重写一次，自动迁移到该电脑的命名空间。
+        const remoteMatches = !!remote && remote.fp === item.snap.fp && !!remote.archived === item.snap.archived && remote.storageLayout !== 'legacy'
         if (remoteMatches) {
           pushedFp.set(item.id, item.snap.fp); pushedArchived.set(item.id, item.snap.archived); dirty.delete(item.id)
+          rememberOwned(state.cloudUrl, item.snap.sourceHost, item.id)
           continue
         }
         if (sameAsPushed && listRes.ok === false) continue
         attempted += 1
         const ok = await pushOneNow(item.id, item.snap, st)
         if (!ok) failed += 1
-        cloudById.set(item.id, { id: item.id, fp: item.snap.fp, archived: item.snap.archived })
+        cloudById.set(sessionIdentity(item.snap), { id: item.id, sourceHost: item.snap.sourceHost, fp: item.snap.fp, archived: item.snap.archived, storageLayout: 'host' })
+      }
+      let removal = { deletedIds: [], failed: [] }
+      if (!disposed) {
+        removal = await reconcileDeletedSessions(locals, st)
+        for (const id of removal.deletedIds) cloudById.delete(sessionIdentity({ id, sourceHost: state.deviceName }))
+        if (removal.failed?.length) { sync.phase = 'online'; sync.lastError = `有 ${removal.failed.length} 条本地已删除会话的云端副本删除失败，稍后重试` }
+        if (removal.deletedIds?.length) sync.lastDeletedAt = Date.now()
       }
       if (sync.phase !== 'offline') {
         sync.cloudSummary = cloudSummaryFromList([...cloudById.values()])
-        if (failed === 0 && listRes.ok) markSyncOk()
+        if (failed === 0 && listRes.ok && !(removal.failed?.length)) markSyncOk()
       }
       if (attempted > 0) log(`核对完成：本机会话 ${locals.length} 条，本次推送 ${attempted} 条，失败 ${failed} 条`)
     } catch (error) {
@@ -400,7 +526,9 @@ export function apply(ctx, config = {}) {
   // ───────────────────────── DSH 事件监听 ─────────────────────────
   ctx.on('session/event', (session) => { try { const id = session?.id ?? session?.header?.id; if (id && !disposed) queueId(id) } catch { /* ignore */ } })
   ctx.on('session/flush', (session) => { try { const id = session?.id ?? session?.header?.id; if (id) { dirty.add(id); requestFlush(200) } } catch { /* ignore */ } })
-  ctx.on('session/disposed', (session) => { try { const id = session?.id ?? session?.header?.id; if (id && dirty.has(id)) requestFlush(150) } catch { /* ignore */ } })
+  ctx.on('session/disposed', (session) => { try { const id = session?.id ?? session?.header?.id; if (!id) return; if (dirty.has(id)) requestFlush(150); else scheduleReconcileSoon() } catch { /* ignore */ } })
+  // DSH 没有单独的 session/deleted 事件；会话离开 live registry 后由持久层复查确认是否真的被本地删除。
+  try { ctx.on('api-session/removed', () => { scheduleReconcileSoon() }) } catch { /* ignore */ }
   for (const evt of ['workspace/session-archived', 'workspace/session-unarchived', 'workspace/archived', 'workspace/changed', 'workspace/session-attached', 'agent/created']) {
     try { ctx.on(evt, () => { scheduleReconcileSoon() }) } catch { /* ignore */ }
   }
@@ -414,8 +542,9 @@ export function apply(ctx, config = {}) {
   if (configured()) { setTimeout(() => { void flushDirty() }, 1500).unref?.() }
   reconcileTimer = setInterval(() => {
     if (disposed || !configured()) return
-    if (dirty.size > 0 || sync.phase !== 'online') void flushDirty()
-    else void refreshCloudSummaryQuiet()
+    // 即使在线也做全量核对：本地删除只表现为会话从持久层消失，必须主动对比归属记录。
+    if (flushing) { flushAgain = true; return }
+    void flushDirty()
   }, Math.max(5000, reconcileMs))
   reconcileTimer.unref?.()
 
@@ -423,6 +552,7 @@ export function apply(ctx, config = {}) {
     disposed = true
     if (timer) { clearTimeout(timer); timer = null }
     if (reconcileTimer) { clearInterval(reconcileTimer); reconcileTimer = null }
+    if (ownershipTimer) { clearTimeout(ownershipTimer); ownershipTimer = null; void saveOwnership().catch(() => {}) }
   })
 
   // ───────────────────────── HTTP 接口（供浏览器半边调用） ─────────────────────────
@@ -549,7 +679,10 @@ export function apply(ctx, config = {}) {
       if (!st.ok) return json(res, 502, { ok: false, error: st.error })
       const list = await st.store.list()
       if (!list.ok) { markSyncFailed(list); return json(res, 502, { ok: false, error: list.error, upstreamStatus: list.status }) }
-      const sessions = (list.sessions ?? []).map(s => ({ ...s, localExists: localIdsCache.has(s.id), localImported: localImportedIds.has(s.id) }))
+      const sessions = (list.sessions ?? []).filter(isSyncableSummary).map(s => {
+        const sourceHost = normalizeSourceHost(s.sourceHost)
+        return { ...s, sourceHost, localExists: localIdsCache.has(s.id), localImported: localImportedIds.has(`${sourceHost}\u0000${s.id}`) }
+      })
       json(res, 200, { ok: true, time: Date.now(), cloudUrl: state.cloudUrl, kind: st.kind, sessions })
     })
 
@@ -558,11 +691,15 @@ export function apply(ctx, config = {}) {
       const q = new URL(req.url ?? '/', 'http://localhost').searchParams
       const id = String(q.get('id') ?? '')
       if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(id)) return json(res, 400, { ok: false, error: 'invalid id' })
+      const hostParam = String(q.get('host') ?? '').trim()
+      if (hostParam.length > 120) return json(res, 400, { ok: false, error: 'invalid host' })
       const st = await ensureStore()
       if (!st.ok) return json(res, 502, { ok: false, error: st.error })
-      const got = await st.store.get(id)
+      const got = await st.store.get(id, hostParam || undefined)
       if (!got.ok) return json(res, got.status === 404 ? 404 : 502, { ok: false, error: got.error, upstreamStatus: got.status })
-      json(res, 200, { ok: true, session: got.session, localExists: localIdsCache.has(id) })
+      const session = { ...got.session, sourceHost: normalizeSourceHost(got.session.sourceHost) }
+      if (!isSyncableSnapshot(session)) return json(res, 404, { ok: false, error: '该会话属于自动化任务、子代理或派生会话，不同步也不显示' })
+      json(res, 200, { ok: true, session, localExists: localIdsCache.has(id) })
     })
 
     reg('/api/import', async (req, res) => {
@@ -601,17 +738,22 @@ export function apply(ctx, config = {}) {
     localImportedIds = new Set()
     try {
       const imported = JSON.parse(await fsp.readFile(path.join(dataDir, 'imported.json'), 'utf8'))
-      if (imported && typeof imported === 'object') for (const [cloudId, localId] of Object.entries(imported)) if (ids.has(localId)) localImportedIds.add(cloudId)
+      if (imported && typeof imported === 'object') {
+        for (const [cloudId, info] of Object.entries(imported)) {
+          const localId = info && typeof info === 'object' ? info.localId : undefined
+          if (localId && ids.has(localId)) localImportedIds.add(`${normalizeSourceHost(info.sourceHost)}\u0000${cloudId}`)
+        }
+      }
     } catch { /* 尚无导入记录 */ }
     cacheRefreshedAt = Date.now()
   }
-  async function rememberImport(cloudId, localId, title) {
+  async function rememberImport(cloudId, localId, title, sourceHost, workspaceId, workspacePath) {
     let imported = {}
     try { imported = JSON.parse(await fsp.readFile(path.join(dataDir, 'imported.json'), 'utf8')) || {} } catch { /* new */ }
-    imported[cloudId] = { localId, title, importedAt: Date.now() }
+    imported[cloudId] = { localId, title, sourceHost: normalizeSourceHost(sourceHost), workspaceId, workspacePath, importedAt: Date.now() }
     await fsp.mkdir(dataDir, { recursive: true })
     await fsp.writeFile(path.join(dataDir, 'imported.json'), JSON.stringify(imported, null, 2), 'utf8')
-    localIdsCache.add(localId); localImportedIds.add(cloudId)
+    localIdsCache.add(localId); localImportedIds.add(`${normalizeSourceHost(sourceHost)}\u0000${cloudId}`)
   }
 
   const importing = new Map()
@@ -622,10 +764,14 @@ export function apply(ctx, config = {}) {
       if (!configured()) throw new Error('尚未设置云服务器地址')
       const st = await ensureStore()
       if (!st.ok) throw new Error(st.error || '云端不可用')
-      const got = await st.store.get(cloudId)
+      const requestedHost = typeof options.sourceHost === 'string' ? options.sourceHost.trim() : ''
+      if (requestedHost.length > 120) throw new Error('上传会话的电脑名过长')
+      const got = await st.store.get(cloudId, requestedHost || undefined)
       if (!got.ok) throw new Error(got.error || '读取云端会话失败')
       const snapshot = got.session
       if (!snapshot || !Array.isArray(snapshot.messages) || snapshot.messages.length === 0) throw new Error('云端会话没有可导入的对话内容')
+      if (!isSyncableSnapshot(snapshot)) throw new Error('该会话由自动化任务或子代理生成，只允许导入用户自己创建的会话')
+      const uploadHost = normalizeSourceHost(snapshot.sourceHost || requestedHost)
 
       const sessionData = ctx.get('sessionData')
       const agents = ctx.get('agents')
@@ -634,18 +780,26 @@ export function apply(ctx, config = {}) {
 
       let workspace
       let cwd
-      if (options.workspaceId && registry) workspace = registry.get(options.workspaceId)
-      if (!workspace && registry) {
-        const list = registry.list()
-        if (list.length > 0) {
-          const cwdOfDefault = (() => { try { return ctx.get('workingDirectory')?.defaultDirectory } catch { return undefined } })()
-          workspace = list.find(w => cwdOfDefault && w.path === cwdOfDefault) ?? list[0]
+      if (registry && typeof registry.create === 'function') {
+        // 按上传会话的电脑名创建（或复用）本地工作区目录与 DSH 工作区，标题就是电脑名。
+        const hostDir = path.join(workspaceRoot, hostWorkspaceDirName(uploadHost))
+        await fsp.mkdir(hostDir, { recursive: true })
+        workspace = await registry.create(hostDir, uploadHost)
+        cwd = workspace.path
+      } else {
+        if (options.workspaceId && registry) workspace = registry.get?.(options.workspaceId)
+        if (!workspace && registry?.list) {
+          const list = registry.list()
+          if (list.length > 0) {
+            const cwdOfDefault = (() => { try { return ctx.get('workingDirectory')?.defaultDirectory } catch { return undefined } })()
+            workspace = list.find(w => cwdOfDefault && w.path === cwdOfDefault) ?? list[0]
+          }
         }
-      }
-      if (workspace) cwd = workspace.path
-      else {
-        try { cwd = ctx.get('workingDirectory')?.defaultDirectory } catch { cwd = undefined }
-        cwd = cwd || (typeof options.cwd === 'string' && options.cwd) || process.cwd()
+        if (workspace) cwd = workspace.path
+        else {
+          try { cwd = ctx.get('workingDirectory')?.defaultDirectory } catch { cwd = undefined }
+          cwd = cwd || (typeof options.cwd === 'string' && options.cwd) || process.cwd()
+        }
       }
 
       const sourceTitle = typeof options.title === 'string' && options.title.trim() ? options.title.trim() : snapshot.title
@@ -657,12 +811,15 @@ export function apply(ctx, config = {}) {
       const data = await sessionData.create(header, { seed: events })
       let handle
       try { handle = await agents.createFromData(data, { mode: 'create' }) } catch (error) { try { await data.close?.() } catch { /* ignore */ } throw error }
-      if (workspace) { try { await workspace.attachSession(handle.agent.id) } catch { /* 已创建成功，挂载失败只影响列表显示 */ } }
+      let workspaceAttached = false
+      if (workspace) {
+        try { await workspace.attachSession(handle.agent.id); workspaceAttached = true } catch (error) { log(`新会话已创建，但挂入工作区「${uploadHost}」失败：${safeMessage(error)}`) }
+      }
       try { await handle.dispose?.() } catch { /* ignore */ }
-      await rememberImport(cloudId, handle.agent.id, title).catch(() => {})
+      await rememberImport(cloudId, handle.agent.id, title, uploadHost, workspace?.id, workspace?.path).catch(() => {})
       try { pushedFp.set(handle.agent.id, fingerprintOf({ title, messages: snapshot.messages })); pushedArchived.set(handle.agent.id, false) } catch { /* ignore */ }
-      log(`已从云端导入会话「${sourceTitle}」→ 本地会话 ${handle.agent.id}`)
-      return { sessionId: handle.agent.id, title, workspaceId: workspace?.id, messageCount: snapshot.messages.length }
+      log(`已从云端导入会话「${sourceTitle}」（来自 ${uploadHost}）→ 本地会话 ${handle.agent.id}，工作区「${workspace?.title || uploadHost}」`)
+      return { sessionId: handle.agent.id, title, workspaceId: workspace?.id, workspaceTitle: workspace?.title || uploadHost, workspacePath: workspace?.path, workspaceAttached, sourceHost: uploadHost, messageCount: snapshot.messages.length }
     })()
     importing.set(cloudId, work)
     try { return await work } finally { importing.delete(cloudId) }

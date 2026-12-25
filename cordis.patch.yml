@@ -9,5 +9,7 @@
         uiRefreshMs: 4000
         # 定时全量核对本机会话与云端差异的间隔（毫秒）
         reconcileMs: 60000
+        # 本地会话消失后，等待多久重读确认再删除云端副本（毫秒）
+        deleteGraceMs: 1500
         # 单次请求超时（毫秒）
         requestTimeoutMs: 20000

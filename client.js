@@ -44,6 +44,8 @@ window.__ModuleLoader__.load({
         tab: 'unarchived',     // unarchived | archived | all
         search: '',
         selectedId: '',
+        selectedHost: '',
+        collapsedHosts: {},
         detail: null,
         detailLoading: false,
         detailError: '',
@@ -124,21 +126,23 @@ window.__ModuleLoader__.load({
         setState({ sessions: Array.isArray(data.sessions) ? data.sessions : [], sessionsError: '', sessionsLoading: false, sessionsLoadedAt: Date.now() })
         // 选中的会话被云端删除了就清掉详情
         const sel = store.state.selectedId
-        if (sel && !(data.sessions || []).some(s => s.id === sel)) setState({ selectedId: '', detail: null })
+        const selHost = store.state.selectedHost
+        if (sel && !(data.sessions || []).some(s => s.id === sel && (!selHost || hostOf(s) === selHost))) setState({ selectedId: '', selectedHost: '', detail: null })
       } catch (error) {
         setState({ sessionsLoading: false, sessionsError: error?.message || String(error) })
       }
     }
 
-    async function loadDetail(id) {
+    async function loadDetail(id, host) {
       if (!id) { setState({ detail: null, detailError: '' }); return }
+      const hostName = host || '未知电脑'
       setState({ detailLoading: true, detailError: '' })
       try {
-        const data = await api(`/cloud/session?id=${encodeURIComponent(id)}`)
-        if (store.state.selectedId === id) setState({ detail: data.session, detailLoading: false })
+        const data = await api(`/cloud/session?id=${encodeURIComponent(id)}&host=${encodeURIComponent(hostName)}`)
+        if (store.state.selectedId === id && store.state.selectedHost === hostName) setState({ detail: data.session, detailLoading: false })
         else setState({ detailLoading: false })
       } catch (error) {
-        if (store.state.selectedId === id) setState({ detailLoading: false, detailError: error?.message || String(error), detail: null })
+        if (store.state.selectedId === id && store.state.selectedHost === hostName) setState({ detailLoading: false, detailError: error?.message || String(error), detail: null })
       }
     }
 
@@ -159,7 +163,7 @@ window.__ModuleLoader__.load({
         setState(prev => ({
           status, saving: false, tokenDraft: '', draftTouched: false,
           urlDraft: status.cloudUrl || '', deviceDraft: status.deviceName || '',
-          sessions: [], sessionsError: '', detail: null, selectedId: '', testResult: null,
+          sessions: [], sessionsError: '', detail: null, selectedId: '', selectedHost: '', collapsedHosts: {}, testResult: null,
           sessionsLoadedAt: 0,
         }))
         if (status.configured) {
@@ -211,17 +215,19 @@ window.__ModuleLoader__.load({
       }
     }
 
-    async function importAndOpen(id) {
+    async function importAndOpen(id, host) {
       if (store.state.importingId) return
       setState({ importingId: id })
       try {
         const result = await api('/import', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ cloudSessionId: id }),
+          body: JSON.stringify({ cloudSessionId: id, sourceHost: host || store.state.selectedHost || undefined }),
         })
         setState({ importingId: '' })
-        notify(`已新建本地会话「${result.title}」，可以在里面继续对话了`, 'success')
+        const place = result.workspaceTitle || host || '未知电脑'
+        if (result.workspaceAttached === false) notify(`已新建本地会话「${result.title}」，但未能挂入工作区「${place}」`, 'error')
+        else notify(`已新建本地会话「${result.title}」，并放入工作区「${place}」`, 'success')
         await refreshStatus()
         await refreshSessions(true)
         // 跳到新会话：先选主面板「对话」，再打开会话
@@ -293,13 +299,30 @@ window.__ModuleLoader__.load({
       .cs-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex: none; }
       .cs-toolbar .cs-input { width: 220px; padding: 5px 9px; }
       .cs-split { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: minmax(240px, 320px) minmax(0, 1fr); gap: 10px; }
-      .cs-list { min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 2px; }
-      .cs-item { text-align: left; font: inherit; color: inherit; cursor: pointer; width: 100%; border: 1px solid var(--dsw-alias-border-l1, rgba(127,127,127,.22)); background: var(--dsw-alias-bg-layer-1, rgba(127,127,127,.04)); border-radius: 9px; padding: 8px 10px; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-      .cs-item:hover { border-color: var(--dsw-alias-border-l2, rgba(127,127,127,.45)); }
-      .cs-item.active { border-color: var(--dsw-alias-brand-primary, #2563eb); background: color-mix(in srgb, var(--dsw-alias-brand-primary, #2563eb) 10%, transparent); }
-      .cs-item .t { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
-      .cs-item .m { font-size: 11px; color: var(--dsw-alias-label-secondary, inherit); opacity: .78; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-      .cs-item .s { font-size: 11.5px; color: var(--dsw-alias-label-secondary, inherit); opacity: .8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      /* 会话列表对齐 DSH 左下角工作区/会话列表：扁平行、无卡片边框，选中仅铺浅灰底，子项相对电脑名缩进 */
+      .cs-list { min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; padding: 0 2px 4px 0; }
+      .cs-host { display: flex; flex-direction: column; gap: 1px; margin-bottom: 5px; }
+      .cs-host-head { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto; align-items: center; column-gap: 6px; row-gap: 1px; width: 100%; min-width: 0; border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; padding: 7px 6px 4px 3px; text-align: left; }
+      .cs-host-head:hover { color: #1d4ed8; }
+      .cs-host-arrow { grid-column: 1; grid-row: 1 / span 2; width: 12px; font-size: 10px; opacity: .7; transition: transform .12s ease; }
+      .cs-host-arrow.collapsed { transform: rotate(-90deg); }
+      .cs-host-name { grid-column: 2; grid-row: 1; font-size: 12.5px; font-weight: 650; min-width: 0; overflow-wrap: anywhere; color: #2563eb; }
+      .cs-host-head:hover .cs-host-name { color: #1d4ed8; }
+      .cs-host-head .cs-pill { grid-column: 3; grid-row: 1; justify-self: end; }
+      .cs-host-count { grid-column: 2 / span 2; grid-row: 2; font-size: 10.5px; color: var(--dsw-alias-label-secondary, inherit); opacity: .68; white-space: normal; }
+      .cs-host-list { display: flex; flex-direction: column; gap: 1px; padding-left: 16px; }
+      .cs-item { text-align: left; font: inherit; color: inherit; cursor: pointer; width: 100%; border: 0; background: transparent; border-radius: 7px; padding: 6px 8px; display: flex; flex-direction: column; gap: 1px; min-width: 0; transition: background .12s ease; }
+      .cs-item:hover { background: var(--dsw-alias-bg-layer-1, rgba(127,127,127,.08)); }
+      .cs-item.active { background: var(--dsw-alias-bg-layer-2, rgba(127,127,127,.15)); }
+      .cs-item-top { display: flex; align-items: flex-start; gap: 8px; width: 100%; min-width: 0; }
+      .cs-item .t { flex: 1 1 auto; min-width: 0; font-size: 13px; font-weight: 550; line-height: 1.45; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .cs-item .time { flex: none; margin-top: 2px; font-size: 10.5px; line-height: 1.35; color: var(--dsw-alias-label-secondary, inherit); opacity: .58; white-space: nowrap; font-variant-numeric: tabular-nums; }
+      .cs-item .m { font-size: 10.5px; color: var(--dsw-alias-label-secondary, inherit); opacity: .72; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+      .cs-item .s { font-size: 11px; color: var(--dsw-alias-label-secondary, inherit); opacity: .7; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      /* 「全部」/「已归档」里的归档会话整条文字压灰，与未归档会话一眼区分 */
+      .cs-item.archived .t { color: var(--dsw-alias-label-secondary, inherit); opacity: .62; font-weight: 500; }
+      .cs-item.archived .time, .cs-item.archived .m, .cs-item.archived .s { opacity: .5; }
+      .cs-item.archived:hover .t, .cs-item.archived.active .t { opacity: .74; }
       .cs-reader { min-height: 0; overflow-y: auto; border: 1px solid var(--dsw-alias-border-l1, rgba(127,127,127,.22)); background: var(--dsw-alias-bg-base, transparent); border-radius: 10px; padding: 12px 14px 16px; display: flex; flex-direction: column; gap: 10px; }
       .cs-reader-head { display: flex; align-items: flex-start; gap: 10px; flex-wrap: wrap; flex: none; }
       .cs-reader-head .grow { flex: 1 1 220px; min-width: 0; }
@@ -375,6 +398,11 @@ window.__ModuleLoader__.load({
       const m = (session?.messages ?? []).find(x => x.role === 'user')
       return m ? m.text.replace(/\s+/g, ' ').slice(0, 120) : ''
     }
+    function hostOf(session) {
+      const host = typeof session?.sourceHost === 'string' ? session.sourceHost.trim() : ''
+      return host || '未知电脑'
+    }
+    function identityKey(session) { return `${hostOf(session)}\u0000${session.id}` }
 
     // ───────────────────────── 图标 ─────────────────────────
     function CloudGlyph({ size = 16 }) {
@@ -423,14 +451,15 @@ window.__ModuleLoader__.load({
             h('div', { className: 'cs-reader-title' }, detail.title || '未命名会话'),
             h('div', { className: 'cs-reader-meta' },
               `${detail.archived ? '已归档' : '未归档'} · ${messages.length} 条消息（用户 ${messages.filter(m => m.role === 'user').length} / 助手 ${messages.filter(m => m.role === 'assistant').length}）· 更新 ${fmtTime(detail.updatedAt)}`,
-              detail.sourceHost ? ` · 来自 ${detail.sourceHost}` : '',
+              ` · 来自 ${hostOf(detail)}`,
+              ' · 新建后放入以上传电脑名命名的工作区',
               h('br'),
               `云端会话 ID：${detail.id}`,
             ),
           ),
           h('button', {
             type: 'button', className: 'cs-btn primary', disabled: !!importing,
-            onClick: () => onImport(detail.id), title: '把这份云端对话复制成一个全新的本地会话，随后可以在里面继续提问；新对话会继续实时同步回云端',
+            onClick: () => onImport(detail.id, hostOf(detail)), title: `在本地工作区「${hostOf(detail)}」中新建一个会话并继续；新对话会继续实时同步回云端`,
           }, importing ? h('span', { className: 'cs-spin' }) : null, importing ? '正在新建本地会话…' : '新建本地会话并继续'),
         ),
         messages.length === 0 ? h('div', { className: 'cs-empty' }, '这个会话没有可显示的对话正文') : null,
@@ -459,12 +488,35 @@ window.__ModuleLoader__.load({
           return String(s.title || '').toLowerCase().includes(q) || String(s.id || '').toLowerCase().includes(q) || String(s.sourceHost || '').toLowerCase().includes(q)
         })
       }, [st.sessions, tab, st.search])
+      const groups = useMemo(() => {
+        const hosts = new Map()
+        for (const s of st.sessions) {
+          const host = hostOf(s)
+          if (!hosts.has(host)) hosts.set(host, { host, sessions: [], total: 0, unarchived: 0, archived: 0 })
+          const g = hosts.get(host)
+          g.total += 1
+          if (s.archived) g.archived += 1; else g.unarchived += 1
+        }
+        const matched = new Map()
+        for (const s of filtered) {
+          const host = hostOf(s)
+          if (!matched.has(host)) matched.set(host, [])
+          matched.get(host).push(s)
+        }
+        const currentHost = String(status?.deviceName || '').trim()
+        return [...matched.entries()].map(([host, list]) => ({ ...hosts.get(host), sessions: list })).sort((a, b) => {
+          if (a.host === currentHost && b.host !== currentHost) return -1
+          if (b.host === currentHost && a.host !== currentHost) return 1
+          return a.host.localeCompare(b.host)
+        })
+      }, [filtered, st.sessions, status?.deviceName])
 
       // 首次进入拉一次状态与会话
       useEffect(() => { void refreshStatus(); void refreshSessions(true) }, [])
 
-      const select = (id) => { setState({ selectedId: id }); void loadDetail(id) }
-      const doImport = async (id) => { await importAndOpen(id) }
+      const select = (session) => { const host = hostOf(session); setState({ selectedId: session.id, selectedHost: host }); void loadDetail(session.id, host) }
+      const doImport = async (id, host) => { await importAndOpen(id, host) }
+      const toggleHost = (host) => setState(prev => ({ collapsedHosts: { ...prev.collapsedHosts, [host]: !prev.collapsedHosts[host] } }))
       const pending = status?.sync?.pendingCount ?? 0
       const summary = status?.sync?.cloudSummary ?? { total: 0, archived: 0, unarchived: 0 }
       const syncedCount = status?.syncedCount ?? 0
@@ -534,20 +586,45 @@ window.__ModuleLoader__.load({
                 st.sessionsError ? h('div', { className: 'cs-banner error' }, `读取云端列表失败：${st.sessionsError}`) : null,
                 filtered.length === 0
                   ? h('div', { className: 'cs-empty' }, st.sessionsLoading ? [h('span', { key: 's', className: 'cs-spin' }), '正在读取云端会话…'] : st.sessions.length === 0 ? ['云端还没有会话', '本机的新对话会在产生后自动出现在这里'] : (st.search ? '没有匹配的会话' : (tab === 'archived' ? '暂无已归档会话' : '暂无未归档会话')))
-                  : filtered.map(s => h('button', {
-                      key: s.id, type: 'button', role: 'option', 'aria-selected': st.selectedId === s.id ? 'true' : 'false',
-                      className: `cs-item${st.selectedId === s.id ? ' active' : ''}`, onClick: () => select(s.id),
-                    },
-                      h('span', { className: 't' }, s.title || '未命名会话'),
-                      h('span', { className: 'm' },
-                        h('span', null, `${s.messageCount} 条`),
-                        h('span', null, fmtTime(s.updatedAt)),
-                        s.archived ? h('span', { className: 'cs-pill' }, '已归档') : null,
-                        s.localExists ? h('span', { className: 'cs-pill' }, '本机已有') : null,
-                        s.sourceHost ? h('span', null, s.sourceHost) : null,
-                      ),
-                      firstUserSnippet(s) ? h('span', { className: 's' }, firstUserSnippet(s)) : null,
-                    )),
+                  : groups.map(group => {
+                      const collapsed = !!st.collapsedHosts[group.host]
+                      const isCurrent = group.host === String(status?.deviceName || '').trim()
+                      return h('div', { key: group.host, className: 'cs-host', 'data-cloud-sync-host': group.host },
+                        h('button', {
+                          type: 'button', className: 'cs-host-head', 'aria-expanded': collapsed ? 'false' : 'true',
+                          title: collapsed ? `展开 ${group.host} 的会话列表` : `收起 ${group.host} 的会话列表`,
+                          onClick: () => toggleHost(group.host),
+                        },
+                          h('span', { className: `cs-host-arrow${collapsed ? ' collapsed' : ''}`, 'aria-hidden': 'true' }, '▼'),
+                          h('span', { className: 'cs-host-name' }, group.host),
+                          isCurrent ? h('span', { className: 'cs-pill ok' }, '本机') : null,
+                          h('span', { className: 'cs-host-count' }, `${group.total} 条 · 未归档 ${group.unarchived} / 已归档 ${group.archived}`),
+                        ),
+                        collapsed ? null : h('div', { className: 'cs-host-list' },
+                          group.sessions.map(s => {
+                            const host = hostOf(s)
+                            const active = st.selectedId === s.id && st.selectedHost === host
+                            return h('button', {
+                              key: identityKey(s), type: 'button', role: 'option', 'aria-selected': active ? 'true' : 'false',
+                              className: `cs-item${s.archived ? ' archived' : ''}${active ? ' active' : ''}`, onClick: () => select(s),
+                              'data-archived': s.archived ? 'true' : 'false',
+                            },
+                              h('span', { className: 'cs-item-top' },
+                                h('span', { className: 't', title: s.title || '未命名会话' }, s.title || '未命名会话'),
+                                h('span', { className: 'time', title: fmtFullTime(s.updatedAt) }, fmtTime(s.updatedAt)),
+                              ),
+                              h('span', { className: 'm' },
+                                h('span', null, `${s.messageCount} 条`),
+                                s.archived ? h('span', { className: 'cs-pill' }, '已归档') : null,
+                                s.localExists ? h('span', { className: 'cs-pill' }, '本机已有') : null,
+                                s.storageLayout === 'legacy' ? h('span', { className: 'cs-pill' }, '旧版存储') : null,
+                              ),
+                              firstUserSnippet(s) ? h('span', { className: 's' }, firstUserSnippet(s)) : null,
+                            )
+                          }),
+                        ),
+                      )
+                    }),
               ),
               h(DetailView, { detail: st.detail, loading: st.detailLoading, error: st.detailError, importing: st.importingId === st.selectedId && !!st.importingId, onImport: doImport }),
             ),
@@ -589,9 +666,10 @@ window.__ModuleLoader__.load({
           const sel = store.state.selectedId
           if (sel && !store.state.detailLoading) {
             // 只在该会话的索引指纹变化时重读全文，避免无谓传输
-            const idx = store.state.sessions.find(s => s.id === sel)
+            const selHost = store.state.selectedHost
+            const idx = store.state.sessions.find(s => s.id === sel && (!selHost || hostOf(s) === selHost))
             const cur = store.state.detail
-            if (idx && (!cur || cur.fp !== idx.fp)) void loadDetail(sel)
+            if (idx && (!cur || cur.fp !== idx.fp || hostOf(cur) !== hostOf(idx))) void loadDetail(sel, hostOf(idx))
           }
         }
       }

@@ -14,7 +14,10 @@ import crypto from 'node:crypto'
 export const SESSION_FORMAT_VERSION = 4
 export const SYNC_PROTOCOL_VERSION = 1
 
-const INCLUDED_NON_USER_KINDS = new Set(['schedule'])
+/** 仅同步用户亲手发出的消息；计划任务注入与子代理派活都不算。 */
+const USER_MESSAGE_KIND = 'user'
+const AUTOMATION_TITLE_SUFFIX = / · \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/
+const SCHEDULE_REMINDER = /^\s*\[SCHEDULE REMINDER\]\s*[\r\n]+This is a scheduled message from the user\b/i
 
 /** 拼接 content 数组里的 text 块。 */
 export function textOfBlocks(content) {
@@ -30,12 +33,40 @@ export function textOfBlocks(content) {
 export function isConversationUserMessage(event, origin) {
   const data = event?.data
   if (!data) return false
-  const kind = data.source?.kind
-  if (kind === 'user') return true
-  if (INCLUDED_NON_USER_KINDS.has(kind)) return true
-  // 子 Agent 会话的首条输入以 agent-message 形式转述，属于该会话的真实对话内容
-  if (origin === 'subagent' && kind === 'agent-message') return true
-  return false
+  return data.source?.kind === USER_MESSAGE_KIND
+}
+
+/** 计划任务自动生成会话时，首条“用户消息”是这段系统提醒，并非真人输入。 */
+export function isScheduleReminderText(text) {
+  return typeof text === 'string' && SCHEDULE_REMINDER.test(text)
+}
+
+/**
+ * 判断一份云端快照是否属于「用户自己创建的主会话」。
+ * 排除：subagent/side/rewind 等带 origin 的派生会话、有父会话/委派深度的子会话、
+ * 没有真实用户消息的会话、仅含计划任务提醒的自动化会话。
+ */
+export function classifySnapshot(snapshot) {
+  if (!snapshot || !Array.isArray(snapshot.messages) || snapshot.messages.length === 0) return 'empty'
+  if (snapshot.origin && snapshot.origin !== 'user') return 'subagent'
+  if (snapshot.parentSession || (Number(snapshot.delegationDepth) || 0) > 0) return 'subagent'
+  const users = snapshot.messages.filter(m => m && m.role === 'user' && typeof m.text === 'string')
+  if (users.length === 0) return 'automation'
+  if (users.every(m => isScheduleReminderText(m.text))) return 'automation'
+  return 'user'
+}
+export function isSyncableSnapshot(snapshot) { return classifySnapshot(snapshot) === 'user' }
+
+/**
+ * 云端索引只有摘要，没有正文。新版快照不会包含子代理/自动化；旧版遗留记录用 origin 与
+ * 计划任务自动追加的时间后缀标题识别。手动创建并手动归档的用户会话不受影响。
+ */
+export function isSyncableSummary(summary) {
+  if (!summary || !summary.id) return false
+  if (summary.origin && summary.origin !== 'user') return false
+  if (summary.parentSession || (Number(summary.delegationDepth) || 0) > 0) return false
+  if (typeof summary.title === 'string' && AUTOMATION_TITLE_SUFFIX.test(summary.title)) return false
+  return true
 }
 
 /**
@@ -111,8 +142,12 @@ export function fingerprintOf(snapshot) {
  */
 export function buildSnapshot({ id, header, events, archived, host, now = Date.now() }) {
   const origin = header?.origin
+  // 只同步用户自己创建的主会话：子代理/派生会话与自动化任务一律不上传。
+  if (origin && origin !== 'user') return null
+  if (header?.parentSession || (Number(header?.delegationDepth) || 0) > 0) return null
   const conv = extractConversation(events, { origin })
-  if (conv.messages.length === 0) return null
+  if (conv.messages.length === 0 || conv.userCount === 0) return null
+  if (conv.messages.filter(m => m.role === 'user').every(m => isScheduleReminderText(m.text))) return null
   const title = (conv.title || fallbackTitle(conv.messages, id)).slice(0, 300)
   const createdAt = Number.isFinite(header?.createdAt) ? header.createdAt : (conv.messages[0]?.time || now)
   const updatedAt = conv.lastTime || createdAt

@@ -41,6 +41,8 @@ globalThis.fetch = async (url, init = {}) => {
     if (p.get('select') && p.get('select') !== '*') { const cols = p.get('select').split(','); rows = rows.map(r => Object.fromEntries(cols.filter(c => c in r).map(c => [c, r[c]]))) }
     for (const [k, v] of p.entries()) { if (v.startsWith('eq.') && k !== 'select') rows = rows.filter(r => String(r[k]) === decodeURIComponent(v.slice(3))) }
     for (const [k, v] of p.entries()) { if (v.startsWith('like.')) { const pat = decodeURIComponent(v.slice(5)); const re = new RegExp('^' + pat.split('*').map(s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$'); rows = rows.filter(r => re.test(String(r[k]))) } }
+    if (p.get('order')) { const [col, dir] = p.get('order').split('.'); rows.sort((a, b) => dir === 'desc' ? String(b[col] ?? '').localeCompare(String(a[col] ?? '')) : String(a[col] ?? '').localeCompare(String(b[col] ?? ''))) }
+    if (p.get('offset')) rows = rows.slice(Number(p.get('offset')))
     if (p.get('limit')) rows = rows.slice(0, Number(p.get('limit')))
     return new Response(JSON.stringify(rows), { status: 200 })
   }
@@ -74,14 +76,25 @@ const ctx = {
 services.webServer = ctx.webServer
 const fakeWorkspace = { id: 'ws-1', path: tmpHome, title: 'mock-ws', sessionIds: [], async attachSession(id) { this.sessionIds.push(id) } }
 workspaces.push(fakeWorkspace)
+const workspaceRoot = path.join(tmpHome, 'DSH-Workspaces')
 services.sessions = { list: () => [...liveSessions.values()].map(x => x.session), get: id => liveSessions.get(id)?.session }
 services.sessionPersistence = { list: async () => [] }
 services.sessionData = { create: async (header, opts) => ({ header, seed: opts.seed, close: async () => {} }) }
 services.agents = { createFromData: async (data) => { const id = data.header.id; const session = { id, header: data.header, snapshotEvents: () => data.seed }; liveSessions.set(id, { session }); return { agent: { id, header: data.header }, dispose: async () => {} } } }
-services.workspaceRegistry = { archivedSessionIds: [], list: () => workspaces, get: id => workspaces.find(w => w.id === id) }
+services.workspaceRegistry = {
+  archivedSessionIds: [], list: () => workspaces, get: id => workspaces.find(w => w.id === id),
+  async create(dir, title) {
+    if (!fs.statSync(dir).isDirectory()) throw new Error('not a directory')
+    let existing = workspaces.find(w => path.resolve(w.path).toLowerCase() === path.resolve(dir).toLowerCase())
+    if (existing) return existing
+    const ws = { id: `ws-host-${workspaces.length}`, path: dir, title, sessionIds: [], async attachSession(id) { this.sessionIds.push(id) } }
+    workspaces.unshift(ws)
+    return ws
+  },
+}
 services.workingDirectory = { defaultDirectory: tmpHome }
 
-const handle = plugin.apply(ctx, { debounceMs: 60, reconcileMs: 600000, requestTimeoutMs: 8000 })
+const handle = plugin.apply(ctx, { debounceMs: 60, reconcileMs: 600000, requestTimeoutMs: 8000, workspaceRoot, deleteGraceMs: 80 })
 await sleep(80)
 const ROOT = '/plugins/dsh-cloud-sync'
 async function call(sub, body, method = 'POST') {
@@ -119,7 +132,8 @@ await test('live session syncs into WorkBuddy qc_config namespace (PUSH), list &
   assert.equal(detail.status, 200); assert.equal(detail.body.session.messages.length, 2); assert.ok(detail.body.session.messages[1].text.includes('console.log(1)'))
   // 命名空间隔离：原有 projects key 不变
   assert.deepEqual(kv.get('projects').value, ['颅内血管支架'])
-  assert.ok(kv.has('dsh_cloud_sync:s:' + sid))
+  assert.ok([...kv.keys()].some(k => k.startsWith('dsh_cloud_sync:v2:head:')), 'new rows are stored in the computer-name namespace')
+  assert.ok(!kv.has('dsh_cloud_sync:s:' + sid), 'new writes do not use the legacy flat key')
 })
 
 await test('archive state propagates and 已归档/未归档 grouping works', async () => {
@@ -131,14 +145,24 @@ await test('archive state propagates and 已归档/未归档 grouping works', as
   assert.equal(list.body.sessions.find(s => s.id === sid).archived, true)
 })
 
-await test('import from WorkBuddy cloud creates a new local session', async () => {
-  const r = await call('/api/import', { cloudSessionId: 'session-wblive-1' })
+await test('import from WorkBuddy cloud creates a local session inside a workspace named after the uploading computer', async () => {
+  const before = workspaces.length
+  const r = await call('/api/import', { cloudSessionId: 'session-wblive-1', sourceHost: '测试机WB' })
   assert.equal(r.status, 200, JSON.stringify(r.body)); assert.equal(r.body.ok, true)
   assert.ok(r.body.sessionId && r.body.sessionId !== 'session-wblive-1')
   assert.equal(r.body.messageCount, 2)
+  assert.equal(r.body.sourceHost, '测试机WB')
+  assert.equal(r.body.workspaceTitle, '测试机WB')
+  assert.equal(r.body.workspaceAttached, true)
+  assert.equal(workspaces.length, before + 1, 'a dedicated host workspace was created')
+  const hostWorkspace = workspaces.find(w => w.title === '测试机WB')
+  assert.ok(hostWorkspace); assert.equal(path.basename(hostWorkspace.path), '测试机WB'); assert.equal(path.dirname(hostWorkspace.path), workspaceRoot)
+  assert.ok(fs.statSync(hostWorkspace.path).isDirectory())
   const local = liveSessions.get(r.body.sessionId).session
   assert.deepEqual(local.snapshotEvents().filter(e => e.type === 'user/message' || e.type === 'assistant/message').map(e => e.data.message ? e.data.message.content[0].text : e.data.content[0].text), ['在 WorkBuddy 云端同步的第一问', '这是助手的回答，含代码：\n```js\nconsole.log(1)\n```'])
-  assert.ok(fakeWorkspace.sessionIds.includes(r.body.sessionId))
+  assert.equal(local.header.cwd, hostWorkspace.path)
+  assert.ok(hostWorkspace.sessionIds.includes(r.body.sessionId))
+  assert.ok(!fakeWorkspace.sessionIds.includes(r.body.sessionId), 'must not go into the default workspace')
 })
 
 await test('sync-now reconciles; status shows WorkBuddy kind & online', async () => {
@@ -148,6 +172,54 @@ await test('sync-now reconciles; status shows WorkBuddy kind & online', async ()
   const st = await call('/api/status', undefined, 'GET')
   assert.equal(st.body.kind, 'workbuddy')
   assert.ok((st.body.sync?.cloudSummary?.total ?? 0) >= 1)
+})
+
+await test('same cloud session id from two computer names is grouped and imported into the matching host workspace', async () => {
+  const sid = 'session-wblive-1'
+  const saved = await call('/api/config', { cloudUrl: SITE, token: '', deviceName: '第二台电脑' })
+  assert.equal(saved.body.deviceName, '第二台电脑')
+  const synced = await call('/api/sync-now', {})
+  assert.equal(synced.status, 200)
+  for (let i = 0; i < 20; i++) { await sleep(120); const l = await call('/api/cloud/sessions', undefined, 'GET'); if (new Set(l.body.sessions.filter(s => s.id === sid).map(s => s.sourceHost)).size === 2) break }
+  const listed = await call('/api/cloud/sessions', undefined, 'GET')
+  const sameId = listed.body.sessions.filter(s => s.id === sid)
+  assert.equal(sameId.length, 2, 'same id on two hosts must yield two cloud rows')
+  assert.deepEqual(sameId.map(s => s.sourceHost).sort(), ['第二台电脑', '测试机WB'].sort())
+  assert.ok(sameId.every(s => s.storageLayout === 'host'))
+  const dOld = await call(`/api/cloud/session?id=${sid}&host=${encodeURIComponent('测试机WB')}`, undefined, 'GET')
+  const dNew = await call(`/api/cloud/session?id=${sid}&host=${encodeURIComponent('第二台电脑')}`, undefined, 'GET')
+  assert.equal(dOld.body.session.sourceHost, '测试机WB'); assert.equal(dNew.body.session.sourceHost, '第二台电脑')
+  const imp = await call('/api/import', { cloudSessionId: sid, sourceHost: '第二台电脑' })
+  assert.equal(imp.status, 200, JSON.stringify(imp.body)); assert.equal(imp.body.sourceHost, '第二台电脑'); assert.equal(imp.body.workspaceTitle, '第二台电脑'); assert.equal(imp.body.workspaceAttached, true)
+  const wsOld = workspaces.find(w => w.title === '测试机WB'); const wsNew = workspaces.find(w => w.title === '第二台电脑')
+  assert.ok(wsOld && wsNew && wsOld.id !== wsNew.id)
+  assert.equal(path.basename(wsNew.path), '第二台电脑'); assert.ok(fs.statSync(wsNew.path).isDirectory())
+  assert.ok(wsNew.sessionIds.includes(imp.body.sessionId)); assert.ok(!wsOld.sessionIds.includes(imp.body.sessionId))
+  const importedLocal = liveSessions.get(imp.body.sessionId).session
+  assert.equal(importedLocal.header.cwd, wsNew.path)
+  assert.equal((await call('/api/status', undefined, 'GET')).body.sync.cloudSummary.hosts.length, 2)
+})
+
+await test('deleting a local session removes only this computer cloud copy; another computer record with same id survives', async () => {
+  const sid = 'session-wblive-1'
+  const before = await call('/api/cloud/sessions', undefined, 'GET')
+  assert.deepEqual(before.body.sessions.filter(s => s.id === sid).map(s => s.sourceHost).sort(), ['第二台电脑', '测试机WB'].sort())
+  // 模拟用户在本地删除原会话：live/persistence 都不再包含它。
+  const removed = liveSessions.get(sid); assert.ok(removed)
+  liveSessions.delete(sid)
+  services.sessions.list = () => [...liveSessions.values()].map(x => x.session)
+  services.sessions.get = id => liveSessions.get(id)?.session
+  const sync = await call('/api/sync-now', {})
+  assert.equal(sync.status, 200)
+  const after = await call('/api/cloud/sessions', undefined, 'GET')
+  const sameId = after.body.sessions.filter(s => s.id === sid)
+  assert.equal(sameId.length, 1, 'only the deleted owner computer copy should be removed; after=' + JSON.stringify(sameId.map(s => [s.sourceHost, s.storageLayout])) + ' status=' + JSON.stringify(sync.body.sync))
+  assert.equal(sameId[0].sourceHost, '测试机WB', 'another computer same-id session must remain untouched')
+  const detailGone = await call(`/api/cloud/session?id=${sid}&host=${encodeURIComponent('第二台电脑')}`, undefined, 'GET')
+  assert.equal(detailGone.status, 404)
+  const ownership = JSON.parse(fs.readFileSync(path.join(tmpHome, 'dsh-cloud-sync', 'ownership.json'), 'utf8'))
+  const owned = ownership.targets[SITE].hosts['第二台电脑']
+  assert.ok(Array.isArray(owned)); assert.ok(!owned.includes(sid), 'deleted id removed from persisted ownership')
 })
 
 for (const d of disposers) { try { d() } catch {} }

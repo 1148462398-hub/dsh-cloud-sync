@@ -1,8 +1,8 @@
 {
   "name": "@local/dsh-cloud-sync",
-  "version": "0.1.0",
+  "version": "0.2.3",
   "type": "module",
-  "description": "云同步会话：在插件面板里填写云服务器地址（自建 cloud-server 或 WorkBuddy 云服务），实时把本机会话的对话记录同步到云端，按已归档/未归档分类展示，并可在任意电脑新建本地会话继续云端对话。",
+  "description": "云同步会话：实时把本机会话同步到云端，按电脑名分开存储并分组展示；从另一台电脑的会话新建本地对话时，自动创建以上传电脑名命名的工作区继续对话。",
   "main": "./index.js",
   "exports": {
     ".": "./index.js",

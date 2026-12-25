@@ -8,6 +8,7 @@ import zlib from 'node:zlib'
 import { fileURLToPath } from 'node:url'
 import {
   extractConversation, buildSnapshot, buildImportSeed, normalizeCloudUrl, cloudRequest, fingerprintOf, sanitizeIncomingSnapshot,
+  classifySnapshot, isSyncableSnapshot, isSyncableSummary,
 } from '../src/core.js'
 // DATA_DIR 必须在模块求值前设置（cloud-server.mjs 顶层读取环境变量），因此动态导入
 const cloudDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-cloud-data-'))
@@ -53,12 +54,28 @@ await test('extractConversation keeps real user + assistant text only', () => {
   assert.equal(conv.lastTime, 2010)
 })
 
-await test('extractConversation handles subagent relay + schedule user messages', () => {
+await test('extractConversation excludes subagent relay and scheduled task injections (only real user input is conversation)', () => {
   const relay = [userEvent(0, '主 Agent 派活', 'agent-message'), assistantEvent(1, [{ type: 'text', text: '收到' }])]
-  assert.equal(extractConversation(relay, { origin: 'subagent' }).messages.length, 2)
-  assert.equal(extractConversation(relay).messages.length, 1, 'non-subagent relay must be excluded')
+  assert.equal(extractConversation(relay, { origin: 'subagent' }).userCount, 0, 'subagent relay is never a real user message')
+  assert.equal(extractConversation(relay, { origin: 'subagent' }).messages.length, 1, 'only the assistant reply remains, and snapshot eligibility still rejects it')
   const sched = [userEvent(0, '[SCHEDULE REMINDER] 每日同步', 'schedule'), assistantEvent(1, [{ type: 'text', text: 'OK' }])]
-  assert.equal(extractConversation(sched).messages.length, 2)
+  assert.equal(extractConversation(sched).userCount, 0, 'scheduled reminder is not a user-created conversation')
+  assert.equal(buildSnapshot({ id: 's-sched', header: {}, events: sched, archived: true, host: 'PC-A' }), null)
+})
+
+await test('only user-created main sessions are syncable; manual archive is kept, subagent/automation excluded', () => {
+  const userEvents = [userEvent(0, '我自己提的问题'), assistantEvent(1, [{ type: 'text', text: '回答' }])]
+  const manualArchived = buildSnapshot({ id: 's-manual', header: {}, events: userEvents, archived: true, host: 'PC-A' })
+  assert.ok(manualArchived); assert.equal(manualArchived.archived, true); assert.equal(classifySnapshot(manualArchived), 'user'); assert.equal(isSyncableSnapshot(manualArchived), true)
+  assert.equal(buildSnapshot({ id: 's-sub', header: { origin: 'subagent', parentSession: 's-parent' }, events: [...userEvents, userEvent(2, '派活', 'agent-message')], archived: false, host: 'PC-A' }), null)
+  assert.equal(buildSnapshot({ id: 's-child', header: { delegationDepth: 1 }, events: userEvents, archived: false, host: 'PC-A' }), null)
+  // 旧版已上传的自动化记录：没有结构化 source 了，但首条 user 正文仍是 SCHEDULE REMINDER。
+  const legacyScheduled = { id: 'legacy-sched', title: '每日知识库同步（坚果云+钉钉） · 2026-12-25 08:48', archived: true, origin: undefined, messages: [{ role: 'user', text: '[SCHEDULE REMINDER]\nThis is a scheduled message from the user\nschedule_id_json: "x"' }, { role: 'assistant', text: '同步完成' }] }
+  assert.equal(classifySnapshot(legacyScheduled), 'automation'); assert.equal(isSyncableSnapshot(legacyScheduled), false)
+  assert.equal(isSyncableSummary({ id: 'legacy-sched', title: legacyScheduled.title, origin: undefined }), false)
+  assert.equal(isSyncableSummary({ id: 'legacy-sub', title: 'Mnemon · Idle review', origin: 'subagent' }), false)
+  assert.equal(isSyncableSummary({ id: 'legacy-user', title: '每日知识库同步规则讨论', origin: undefined, archived: true }), true, 'manual user session is not excluded by keyword')
+  assert.equal(isSyncableSummary({ id: 's-manual', title: '我自己提的问题', origin: undefined, archived: true }), true)
 })
 
 await test('extractConversation uses last session/title; fallbackTitle when none', () => {
@@ -183,6 +200,26 @@ await test('cloud concurrent PUTs for same id end with valid JSON', async () => 
   assert.equal(detail.data.session.messages.length, 2)
 })
 
+await test('cloud stores same session id under different computer directories and resolves by host', async () => {
+  const mk = (host, text) => buildSnapshot({ id: 'session-shared', header: { createdAt: 100 }, events: [userEvent(0, text), assistantEvent(1, [{ type: 'text', text: `回复-${host}` }])], archived: false, host })
+  const a = await cloudRequest(CLOUD_URL, '/api/v1/sessions/session-shared', { method: 'PUT', body: mk('PC-A', '来自 A') })
+  const b = await cloudRequest(CLOUD_URL, '/api/v1/sessions/session-shared', { method: 'PUT', body: mk('PC-B', '来自 B') })
+  assert.equal(a.ok, true); assert.equal(b.ok, true); assert.equal(a.data.sourceHost, 'PC-A'); assert.equal(b.data.sourceHost, 'PC-B')
+  const list = await cloudRequest(CLOUD_URL, '/api/v1/sessions')
+  const rows = list.data.sessions.filter(s => s.id === 'session-shared')
+  assert.equal(rows.length, 2); assert.deepEqual(rows.map(s => s.sourceHost).sort(), ['PC-A', 'PC-B']); assert.ok(rows.every(s => s.storageLayout === 'host'))
+  const dirA = path.join(cloudDataDir, 'sessions', 'PC-A'); const dirB = path.join(cloudDataDir, 'sessions', 'PC-B')
+  assert.ok(fs.statSync(dirA).isDirectory()); assert.ok(fs.statSync(dirB).isDirectory())
+  assert.equal(fs.readdirSync(dirA).filter(n => n.endsWith('.json')).length, 1); assert.equal(fs.readdirSync(dirB).filter(n => n.endsWith('.json')).length, 1)
+  const ga = await cloudRequest(CLOUD_URL, '/api/v1/sessions/session-shared?host=PC-A'); assert.equal(ga.data.session.sourceHost, 'PC-A'); assert.equal(ga.data.session.messages[0].text, '来自 A')
+  const gb = await cloudRequest(CLOUD_URL, '/api/v1/sessions/session-shared?host=PC-B'); assert.equal(gb.data.session.sourceHost, 'PC-B'); assert.equal(gb.data.session.messages[0].text, '来自 B')
+  const ambiguous = await cloudRequest(CLOUD_URL, '/api/v1/sessions/session-shared'); assert.equal(ambiguous.status, 404, 'without host a duplicate id is ambiguous and not guessed')
+  assert.equal((await cloudRequest(CLOUD_URL, '/api/v1/sessions/session-shared?host=PC-A', { method: 'DELETE' })).ok, true)
+  const after = (await cloudRequest(CLOUD_URL, '/api/v1/sessions')).data.sessions.filter(s => s.id === 'session-shared')
+  assert.equal(after.length, 1); assert.equal(after[0].sourceHost, 'PC-B')
+  assert.equal((await cloudRequest(CLOUD_URL, '/api/v1/sessions/session-shared?host=PC-B', { method: 'DELETE' })).ok, true)
+})
+
 // ───────────────────────── 3. Host 插件（假 ctx） ─────────────────────────
 console.log('host plugin (fake ctx):')
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-test-'))
@@ -220,13 +257,23 @@ function makeFakeCtx() {
     sessionPersistence: { list: async () => [...stored.entries()].map(([id, s]) => ({ header: s.header, location: { path: path.join(tmpHome, 'fake', `${id}.json`) } })) },
     sessionData: { create: async (header, opts) => ({ header, seed: opts.seed }) },
     agents: { createFromData: async (data, opts) => { const ag = { id: data.header.id, header: data.header, events: data.seed }; liveSessions.set(ag.id, { session: { ...ag, snapshotEvents: () => ag.events, header: data.header } }); return { agent: { id: ag.id, header: data.header }, dispose: async () => {} } } },
-    workspaceRegistry: { archivedSessionIds: [], list: () => workspaces },
+    workspaceRegistry: {
+      archivedSessionIds: [], list: () => workspaces,
+      async create(dir, title) {
+        if (!fs.statSync(dir).isDirectory()) throw new Error('not a directory')
+        let existing = workspaces.find(w => path.resolve(w.path).toLowerCase() === path.resolve(dir).toLowerCase())
+        if (existing) return existing
+        const ws = { id: `ws-host-${workspaces.length}`, path: dir, title, sessionIds: [], async attachSession(id) { this.sessionIds.push(id) } }
+        workspaces.unshift(ws)
+        return ws
+      },
+    },
     workingDirectory: { defaultDirectory: tmpHome },
   }
   return { ctx, listeners, routes, liveSessions, stored, workspaces, disposers, services }
 }
 const fake = makeFakeCtx()
-const handle = plugin.apply(fake.ctx, { debounceMs: 60, reconcileMs: 600000, requestTimeoutMs: 5000 })
+const handle = plugin.apply(fake.ctx, { debounceMs: 60, reconcileMs: 600000, requestTimeoutMs: 5000, workspaceRoot: path.join(tmpHome, 'DSH-Workspaces'), deleteGraceMs: 80 })
 await sleep(100)
 const ROUTE = '/plugins/dsh-cloud-sync'
 
@@ -300,7 +347,11 @@ await test('host: import creates a new local session with seeded events and atta
   const conv = extractConversation(local.events)
   assert.deepEqual(conv.messages.map(m => [m.role, m.text]), cloudSession.messages.map(m => [m.role, m.text]))
   assert.ok(conv.title.includes('云同步'))
-  assert.equal(local.header.version, 4); assert.equal(local.header.cwd, tmpHome)
+  assert.equal(created.body.workspaceTitle, '测试机A'); assert.equal(created.body.workspaceAttached, true)
+  const hostWorkspace = fake.workspaces.find(w => w.title === '测试机A')
+  assert.ok(hostWorkspace); assert.equal(path.basename(hostWorkspace.path), '测试机A')
+  assert.ok(fs.statSync(hostWorkspace.path).isDirectory()); assert.ok(hostWorkspace.sessionIds.includes(created.body.sessionId))
+  assert.equal(local.header.version, 4); assert.equal(local.header.cwd, hostWorkspace.path)
 })
 
 await test('host: importing unknown session returns error', async () => {
@@ -311,6 +362,41 @@ await test('host: importing unknown session returns error', async () => {
 await test('host: sync-now forces full reconcile', async () => {
   const r = await callRoute('/api/sync-now', {})
   assert.equal(r.status, 200); assert.equal(r.body.ok, true)
+})
+
+await test('host: subagent and schedule-generated conversations are hidden from list/detail and refused by import', async () => {
+  const now = Date.now()
+  const legacySub = { protocol: 1, id: 'session-legacy-sub', title: 'Mnemon · Idle review', archived: true, createdAt: now, updatedAt: now, messageCount: 1, origin: 'subagent', sourceHost: 'PC-LEGACY', messages: [{ role: 'user', text: '你是子代理，执行审查', time: now }], fp: 'fp-sub' }
+  const legacySched = { protocol: 1, id: 'session-legacy-sched', title: '每日知识库同步（坚果云+钉钉） · 2026-12-25 08:48', archived: true, createdAt: now, updatedAt: now, messageCount: 2, sourceHost: 'PC-LEGACY', messages: [{ role: 'user', text: '[SCHEDULE REMINDER]\nThis is a scheduled message from the user\nschedule_id_json: "schedule-x"', time: now }, { role: 'assistant', text: '同步完成', time: now + 1 }], fp: 'fp-sched' }
+  for (const snap of [legacySub, legacySched]) { const put = await cloudRequest(CLOUD_URL, `/api/v1/sessions/${snap.id}`, { method: 'PUT', body: snap }); assert.equal(put.ok, true, JSON.stringify(put)) }
+  const listed = await callRoute('/api/cloud/sessions', undefined, 'GET')
+  assert.ok(!listed.body.sessions.some(s => s.id === legacySub.id || s.id === legacySched.id), 'excluded sessions must not appear in plugin list')
+  const detailSub = await callRoute(`/api/cloud/session?id=${legacySub.id}&host=${encodeURIComponent('PC-LEGACY')}`, undefined, 'GET'); assert.equal(detailSub.status, 404)
+  const detailSched = await callRoute(`/api/cloud/session?id=${legacySched.id}&host=${encodeURIComponent('PC-LEGACY')}`, undefined, 'GET'); assert.equal(detailSched.status, 404)
+  const imp = await callRoute('/api/import', { cloudSessionId: legacySched.id, sourceHost: 'PC-LEGACY' }); assert.equal(imp.status, 500); assert.match(imp.body.error, /自动化|子代理|只允许|不存在|404/)
+  for (const id of [legacySub.id, legacySched.id]) await cloudRequest(CLOUD_URL, `/api/v1/sessions/${id}?host=PC-LEGACY`, { method: 'DELETE' })
+})
+
+await test('host: deleting a local session triggers deletion of its cloud copy using persisted ownership', async () => {
+  const sid = 'session-live-1'
+  const before = await callRoute('/api/cloud/session?id=' + sid, undefined, 'GET')
+  assert.equal(before.status, 200)
+  // 删除本地会话：live registry + persistence 都不再列出它。
+  const originalList = fake.services.sessions.list
+  const originalGet = fake.services.sessions.get
+  fake.liveSessions.delete(sid)
+  fake.services.sessions.list = () => [...fake.liveSessions.values()].map(x => x.session).filter(s => s.id !== sid)
+  fake.services.sessions.get = id => id === sid ? undefined : originalGet(id)
+  const r = await callRoute('/api/sync-now', {})
+  assert.equal(r.status, 200)
+  assert.ok((r.body.sync?.lastDeletedAt ?? 0) > 0, 'sync status records a propagated deletion')
+  const after = await callRoute('/api/cloud/session?id=' + sid, undefined, 'GET')
+  assert.equal(after.status, 404, 'cloud copy is gone after local deletion')
+  const raw = await cloudRequest(CLOUD_URL, '/api/v1/sessions')
+  assert.ok(!raw.data.sessions.some(s => s.id === sid))
+  const own = JSON.parse(fs.readFileSync(path.join(tmpHome, 'dsh-cloud-sync', 'ownership.json'), 'utf8'))
+  assert.ok(!own.targets[CLOUD_URL].hosts['测试机A'].includes(sid))
+  // 清理这个测试里其它 imported fixture 不影响后续断言；cloud server 仅本机测试实例。
 })
 
 await test('host: non-owner denied', async () => {

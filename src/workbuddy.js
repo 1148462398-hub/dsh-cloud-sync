@@ -16,9 +16,10 @@
  *
  *  B. 复用 qc_config（默认立即生效）：该 app 的云库里已有 qc_config（key TEXT 主键 → value JSONB），对 anon 团队共享可读写。
  *     用专属命名空间 key（dsh_cloud_sync:…）存会话，绝不碰应用自己的 key（projects / order_seq / users / skills / org / admin_pwd / sessions / dingtalk_sync / lines …）：
- *        dsh_cloud_sync:s:<id>       会话头（小）：{ v, id, title, archived, archivedAt, createdAt, updatedAt, messageCount, lastEventSeq, origin, sourceHost, fp, chunkCount }
- *        dsh_cloud_sync:c:<id>:<n>   第 n 块正文：{ part: n, gz: base64(gzip(JSON([{role,text,time}]))) }
- *     列表 = 只读 `key like 'dsh_cloud_sync:s:*'` 的小行；正文 = 按 id 读分块再解压拼回。
+ *        v2（当前写入，按电脑名物理分区）：dsh_cloud_sync:v2:head:<hostKey>:<idKey>，正文在 dsh_cloud_sync:v2:chunk:<hostKey>:<idKey>:<n>
+ *        旧版（只读兼容）：dsh_cloud_sync:s:<id> / dsh_cloud_sync:c:<id>:<n>
+ *     hostKey = base64url(电脑名)，同一台电脑下的会话按电脑名分开存储，不同电脑的会话即使 id 相同也不互相覆盖。
+ *     旧版行仍可列出、查看、按需迁移到 v2（put 后删除同电脑同 id 的旧行）。
  */
 import zlib from 'node:zlib'
 import { sanitizeIncomingSnapshot } from './core.js'
@@ -28,8 +29,21 @@ export const WB_DEDICATED_TABLE = 'cloud_sync_sessions'
 export const WB_KEY_PREFIX = 'dsh_cloud_sync:'
 export const WB_HEAD_PREFIX = `${WB_KEY_PREFIX}s:`
 export const WB_CHUNK_PREFIX = `${WB_KEY_PREFIX}c:`
+export const WB_HOST_ROOT = `${WB_KEY_PREFIX}v2:`
+export const WB_HOST_HEAD_PREFIX = `${WB_HOST_ROOT}head:`
+export const WB_HOST_CHUNK_PREFIX = `${WB_HOST_ROOT}chunk:`
+export const UNKNOWN_SOURCE_HOST = '未知电脑'
 /** 单块压缩前的原始字符上限 */
 export const WB_MAX_CHUNK_CHARS = 1_800_000
+
+export function normalizeSourceHost(host) {
+  const value = typeof host === 'string' ? host.trim() : ''
+  return (value || UNKNOWN_SOURCE_HOST).slice(0, 120)
+}
+function hostToken(host) { return Buffer.from(normalizeSourceHost(host), 'utf8').toString('base64url') }
+function sessionToken(id) { return Buffer.from(String(id), 'utf8').toString('base64url') }
+function v2HeadKey(host, id) { return `${WB_HOST_HEAD_PREFIX}${hostToken(host)}:${sessionToken(id)}` }
+function v2ChunkPrefix(host, id) { return `${WB_HOST_CHUNK_PREFIX}${hostToken(host)}:${sessionToken(id)}:` }
 
 export class WorkbuddyConfigError extends Error {
   constructor(message) { super(message); this.name = 'WorkbuddyConfigError'; this.code = 'WORKBUDDY_NOT_CONFIGURED' }
@@ -96,7 +110,7 @@ function summaryOf(head, row) {
   return {
     id: h.id, title: h.title || '', archived: !!h.archived, archivedAt: h.archivedAt || 0,
     createdAt: h.createdAt || 0, updatedAt: h.updatedAt || 0, messageCount: h.messageCount || 0,
-    fp: h.fp || '', origin: h.origin || undefined, sourceHost: h.sourceHost || undefined,
+    fp: h.fp || '', origin: h.origin || undefined, sourceHost: normalizeSourceHost(h.sourceHost),
   }
 }
 
@@ -143,30 +157,37 @@ export function createWorkbuddyStore(config) {
     async list() {
       const r = await rest(`${WB_DEDICATED_TABLE}?select=id,title,archived,archived_at_ms,created_at_ms,updated_at_ms,message_count,fingerprint,origin,source_host,updated_at&order=updated_at.desc`)
       if (!r.ok) return r
-      return { ok: true, latencyMs: r.latencyMs, sessions: (r.data || []).map(row => summaryOf(null, row)) }
+      return { ok: true, latencyMs: r.latencyMs, sessions: (r.data || []).map(row => ({ ...summaryOf(null, row), storageLayout: 'host' })) }
     },
-    async get(id) {
+    async get(id, host) {
       const r = await rest(`${WB_DEDICATED_TABLE}?select=*&id=eq.${enc(id)}&limit=1`)
       if (!r.ok) return r
       const row = (r.data || [])[0]
       if (!row) return { ok: false, status: 404, error: '云端没有这条会话' }
+      if (host && normalizeSourceHost(row.source_host) !== normalizeSourceHost(host)) return { ok: false, status: 404, error: '该电脑名下没有这条会话' }
       let messages = row.messages
       if (typeof messages === 'string') { try { messages = JSON.parse(messages) } catch { messages = [] } }
       if (!Array.isArray(messages)) messages = []
-      return { ok: true, session: { ...summaryOf(null, row), messages: messages.map(m => ({ role: m.role, text: String(m.text ?? ''), time: Number.isFinite(m.time) ? m.time : 0 })) } }
+      return { ok: true, session: { ...summaryOf(null, row), storageLayout: 'host', messages: messages.map(m => ({ role: m.role, text: String(m.text ?? ''), time: Number.isFinite(m.time) ? m.time : 0 })) } }
     },
     async put(id, snap) {
+      const host = normalizeSourceHost(snap.sourceHost)
+      snap.sourceHost = host
       const row = {
         id: snap.id, title: snap.title, archived: !!snap.archived, archived_at_ms: snap.archivedAt || 0, created_at_ms: snap.createdAt || 0,
         updated_at_ms: snap.updatedAt || 0, message_count: snap.messageCount, last_event_seq: snap.lastEventSeq || 0,
-        origin: snap.origin || null, source_host: snap.sourceHost || null, fingerprint: snap.fp, messages: snap.messages,
+        origin: snap.origin || null, source_host: host, fingerprint: snap.fp, messages: snap.messages,
         updated_at: new Date().toISOString(),
       }
       const r = await rest(`${WB_DEDICATED_TABLE}?on_conflict=id`, { method: 'POST', prefer: 'resolution=merge-duplicates,return=representation', body: row })
       if (!r.ok) return r
       return { ok: true, status: 200, id, fp: snap.fp, latencyMs: r.latencyMs }
     },
-    async remove(id) {
+    async remove(id, host) {
+      if (host) {
+        const got = await dedicated.get(id, host)
+        if (!got.ok) return got.status === 404 ? { ok: true, id } : got
+      }
       const r = await rest(`${WB_DEDICATED_TABLE}?id=eq.${enc(id)}`, { method: 'DELETE', prefer: 'return=minimal' })
       return r.ok ? { ok: true, status: 200, id } : r
     },
@@ -180,9 +201,19 @@ export function createWorkbuddyStore(config) {
     return { ok: true, latencyMs: r.latencyMs, value: row ? row.value : undefined }
   }
   async function listByPrefix(prefix) {
-    const r = await rest(`${WB_DEFAULT_TABLE}?select=key,value&key=like.${enc(prefix + '*')}`)
-    if (!r.ok) return r
-    return { ok: true, latencyMs: r.latencyMs, rows: (r.data || []).map(x => ({ key: x.key, value: x.value })) }
+    // WorkBuddy/PostgREST 单次可能只返回前 1000 行；必须分页，否则旧会话一多就会漏列、漏迁移或漏清理。
+    const pageSize = 1000
+    const rows = []
+    let latencyMs = 0
+    for (let offset = 0; offset < 200000; offset += pageSize) {
+      const r = await rest(`${WB_DEFAULT_TABLE}?select=key,value&key=like.${enc(prefix + '*')}&order=key.asc&limit=${pageSize}&offset=${offset}`)
+      if (!r.ok) return r
+      latencyMs = r.latencyMs
+      const page = (r.data || []).map(x => ({ key: x.key, value: x.value }))
+      rows.push(...page)
+      if (page.length < pageSize) break
+    }
+    return { ok: true, latencyMs, rows }
   }
   async function upsertRow(k, value) {
     return await rest(`${WB_DEFAULT_TABLE}?on_conflict=key`, { method: 'POST', prefer: 'resolution=merge-duplicates,return=minimal', body: { key: k, value, updated_at: new Date().toISOString() } })
@@ -193,46 +224,117 @@ export function createWorkbuddyStore(config) {
   const kv = {
     name: WB_DEFAULT_TABLE,
     async list() {
-      const r = await listByPrefix(WB_HEAD_PREFIX)
-      if (!r.ok) return r
-      const sessions = []
-      for (const row of r.rows) { const v = row.value; if (v && typeof v === 'object' && typeof v.id === 'string') sessions.push(summaryOf(v)) }
+      const [legacy, hosted] = await Promise.all([listByPrefix(WB_HEAD_PREFIX), listByPrefix(WB_HOST_HEAD_PREFIX)])
+      if (!legacy.ok) return legacy
+      if (!hosted.ok) return hosted
+      const byIdentity = new Map()
+      for (const row of legacy.rows) {
+        const v = row.value
+        if (v && typeof v === 'object' && typeof v.id === 'string') {
+          const item = { ...summaryOf(v), storageLayout: 'legacy' }
+          byIdentity.set(`${item.sourceHost}\u0000${item.id}`, item)
+        }
+      }
+      // v2 覆盖同电脑同 id 的旧记录；不同电脑即使 id 相同也各占一条。
+      for (const row of hosted.rows) {
+        const v = row.value
+        if (v && typeof v === 'object' && typeof v.id === 'string') {
+          const item = { ...summaryOf(v), storageLayout: 'host' }
+          byIdentity.set(`${item.sourceHost}\u0000${item.id}`, item)
+        }
+      }
+      const sessions = [...byIdentity.values()]
       sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-      return { ok: true, latencyMs: r.latencyMs, sessions }
+      return { ok: true, latencyMs: hosted.latencyMs, sessions }
     },
-    async get(id) {
-      const head = await getRow(`${WB_HEAD_PREFIX}${id}`)
+    async get(id, host) {
+      if (!host) {
+        const matches = (await kv.list()).sessions.filter(s => s.id === id)
+        if (matches.length === 0) return { ok: false, status: 404, error: '云端没有这条会话' }
+        if (matches.length > 1) return { ok: false, status: 409, error: '多台电脑存在同名会话 ID，请指定电脑名后重试' }
+        host = matches[0].sourceHost
+      }
+      const normalized = normalizeSourceHost(host)
+      const head = await getRow(v2HeadKey(normalized, id))
       if (!head.ok) return head
-      if (!head.value) return { ok: false, status: 404, error: '云端没有这条会话' }
+      if (head.value) {
+        const chunks = await listByPrefix(v2ChunkPrefix(normalized, id))
+        if (!chunks.ok) return chunks
+        const messages = []
+        for (const c of chunks.rows.map(x => x.value).filter(Boolean).sort((a, b) => (a.part ?? 0) - (b.part ?? 0))) messages.push(...decodeChunk(c))
+        return { ok: true, session: { ...summaryOf(head.value), storageLayout: 'host', messageCount: messages.length, messages } }
+      }
+      // 旧版没有电脑名分区：只在记录的 sourceHost 与请求匹配时回退读取。
+      const legacyHead = await getRow(`${WB_HEAD_PREFIX}${id}`)
+      if (!legacyHead.ok) return legacyHead
+      if (!legacyHead.value) return { ok: false, status: 404, error: '云端没有这条会话' }
+      if (normalizeSourceHost(legacyHead.value.sourceHost) !== normalized) return { ok: false, status: 404, error: '该电脑名下没有这条会话' }
       const chunks = await listByPrefix(`${WB_CHUNK_PREFIX}${id}:`)
       if (!chunks.ok) return chunks
       const messages = []
       for (const c of chunks.rows.map(x => x.value).filter(Boolean).sort((a, b) => (a.part ?? 0) - (b.part ?? 0))) messages.push(...decodeChunk(c))
-      return { ok: true, session: { ...summaryOf(head.value), messageCount: messages.length, messages } }
+      return { ok: true, session: { ...summaryOf(legacyHead.value), storageLayout: 'legacy', messageCount: messages.length, messages } }
     },
     async put(id, snap) {
-      const prevHead = await getRow(`${WB_HEAD_PREFIX}${id}`)
-      if (!prevHead.ok) return prevHead
-      const prev = prevHead.value
+      const host = normalizeSourceHost(snap.sourceHost)
+      snap.sourceHost = host
+      const newHeadKey = v2HeadKey(host, id)
+      const newChunkPrefix = v2ChunkPrefix(host, id)
+      const prevNew = await getRow(newHeadKey)
+      if (!prevNew.ok) return prevNew
+      const prevLegacy = await getRow(`${WB_HEAD_PREFIX}${id}`)
+      if (!prevLegacy.ok) return prevLegacy
+      const canMigrateLegacy = !!(prevLegacy.value && normalizeSourceHost(prevLegacy.value.sourceHost) === host)
+      const prev = prevNew.value || (canMigrateLegacy ? prevLegacy.value : undefined)
       snap.archivedAt = snap.archived ? (prev?.archived && prev.archivedAt ? prev.archivedAt : Date.now()) : 0
       const { head, chunks } = headOf(snap)
       let last = null
       for (let i = 0; i < chunks.length; i++) {
-        const r = await upsertRow(`${WB_CHUNK_PREFIX}${id}:${i}`, encodeChunk(i, chunks[i]))
+        const r = await upsertRow(`${newChunkPrefix}${i}`, encodeChunk(i, chunks[i]))
         if (!r.ok) return r
         last = r
       }
-      const hw = await upsertRow(`${WB_HEAD_PREFIX}${id}`, head)
+      const hw = await upsertRow(newHeadKey, head)
       if (!hw.ok) return hw
       const oldCount = Number(prev?.chunkCount) || 0
-      for (let i = chunks.length; i < oldCount; i++) { try { await deleteRow(`${WB_CHUNK_PREFIX}${id}:${i}`) } catch { /* ignore */ } }
+      for (let i = chunks.length; i < oldCount; i++) { try { await deleteRow(`${newChunkPrefix}${i}`) } catch { /* ignore */ } }
+      if (canMigrateLegacy) {
+        // 同电脑同 id 的旧版行已迁移到 v2，清理旧 key，避免留下过期副本。
+        const legacyCount = Math.max(Number(prevLegacy.value?.chunkCount) || 0, chunks.length)
+        for (let i = 0; i < legacyCount; i++) { try { await deleteRow(`${WB_CHUNK_PREFIX}${id}:${i}`) } catch { /* ignore */ } }
+        try { await deleteRow(`${WB_HEAD_PREFIX}${id}`) } catch { /* ignore */ }
+      }
       return { ok: true, status: 200, id, fp: snap.fp, latencyMs: hw.latencyMs }
     },
-    async remove(id) {
-      const rows = await listByPrefix(`${WB_CHUNK_PREFIX}${id}:`)
-      if (rows.ok) for (const row of rows.rows) { await deleteRow(row.key) }
-      const r = await deleteRow(`${WB_HEAD_PREFIX}${id}`)
-      return r.ok ? { ok: true, status: 200, id } : r
+    async remove(id, host) {
+      let hosts = []
+      if (host) hosts = [normalizeSourceHost(host)]
+      else if (typeof id === 'string') {
+        hosts = [...new Set((await kv.list()).sessions.filter(s => s.id === id).map(s => s.sourceHost))]
+        if (hosts.length === 0) {
+          // 旧调用没带电脑名且 list 里已无记录：至少清理旧版 key
+          const rows = await listByPrefix(`${WB_CHUNK_PREFIX}${id}:`)
+          if (rows.ok) for (const row of rows.rows) { await deleteRow(row.key) }
+          let res = await deleteRow(`${WB_HEAD_PREFIX}${id}`)
+          return res.ok ? { ok: true, status: 200, id } : res
+        }
+      }
+      let last = null
+      for (const h of hosts) {
+        const rows = await listByPrefix(v2ChunkPrefix(h, id))
+        if (!rows.ok) return rows
+        for (const row of rows.rows) { const r = await deleteRow(row.key); if (!r.ok) last = r }
+        const r = await deleteRow(v2HeadKey(h, id))
+        if (!r.ok) last = r
+        const legacyHead = await getRow(`${WB_HEAD_PREFIX}${id}`)
+        if (legacyHead.ok && legacyHead.value && normalizeSourceHost(legacyHead.value.sourceHost) === h) {
+          const legacyRows = await listByPrefix(`${WB_CHUNK_PREFIX}${id}:`)
+          if (legacyRows.ok) for (const row of legacyRows.rows) { await deleteRow(row.key) }
+          await deleteRow(`${WB_HEAD_PREFIX}${id}`)
+        }
+        if (!last) last = r
+      }
+      return last && !last.ok ? last : { ok: true, status: 200, id }
     },
   }
 
@@ -253,8 +355,8 @@ export function createWorkbuddyStore(config) {
     },
     _impl() { return backend === 'dedicated' ? dedicated : kv },
     async list() { return await this._impl().list() },
-    async get(id) { return await this._impl().get(id) },
+    async get(id, host) { return await this._impl().get(id, host) },
     async put(id, snap) { return await this._impl().put(id, snap) },
-    async remove(id) { return await this._impl().remove(id) },
+    async remove(id, host) { return await this._impl().remove(id, host) },
   }
 }
