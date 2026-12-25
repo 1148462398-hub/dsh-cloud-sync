@@ -1,0 +1,13 @@
+# dsh-cloud-sync — 云同步会话（左侧边栏输入云服务器地址，实时同步对话记录）
+- insert:
+    - id: cloud-sync
+      name: '@local/dsh-cloud-sync'
+      config:
+        # 会话有新事件后多久推送一次（毫秒）
+        debounceMs: 800
+        # 云端列表自动刷新间隔（毫秒）
+        uiRefreshMs: 4000
+        # 定时全量核对本机会话与云端差异的间隔（毫秒）
+        reconcileMs: 60000
+        # 单次请求超时（毫秒）
+        requestTimeoutMs: 20000

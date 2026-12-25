@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Cloud session sync",
+    "description": "Enter a cloud server address in the left sidebar to sync conversation records in real time, grouped as archived and unarchived; continue any cloud conversation in a new local session on another computer.",
+    "detail": "docs/DETAIL.md"
+  }
+}

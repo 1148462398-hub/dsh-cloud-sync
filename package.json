@@ -1,0 +1,53 @@
+{
+  "name": "@local/dsh-cloud-sync",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "云同步会话：在插件面板里填写云服务器地址（自建 cloud-server 或 WorkBuddy 云服务），实时把本机会话的对话记录同步到云端，按已归档/未归档分类展示，并可在任意电脑新建本地会话继续云端对话。",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "src",
+    "server",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "docs",
+    "README.md",
+    "tests"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": []
+    }
+  },
+  "license": "MIT",
+  "engines": {
+    "dsh": "^0.3.0-rc.5"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "cloud-sync",
+    "session-sync"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/1148462398-hub/dsh-cloud-sync.git"
+  },
+  "homepage": "https://github.com/1148462398-hub/dsh-cloud-sync#readme"
+}

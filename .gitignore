@@ -1,0 +1,14 @@
+# Dependencies / build output (this plugin has no third-party dependencies)
+node_modules/
+dist/
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+
+# Local runtime data and secrets (never commit)
+server/data/
+server/cloud-sync.env
+.env
+.env.local
+*.local.json
