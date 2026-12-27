@@ -22,8 +22,9 @@
 
 ## 验证状态
 
-- `node tests/test.mjs`：20/20 通过（对话提取过滤、指纹、URL 规范化、v4 导入种子、自建云端接口与令牌鉴权、Host 路由、实时推送、归档态传播、导入新建会话、全量核对、非 owner 拒绝）。
-- `node tests/workbuddy.test.mjs`：8/8 通过（WorkBuddy 适配器：站点发现、KV 命名空间、分块压缩往返、归档时间保持、旧分块清理、专用表模式、错误密钥提示）。
-- `node tests/workbuddy.host.test.mjs`：5/5 通过（Host 端到端：保存 WorkBuddy 地址 → 自动识别 → 实时会话写入命名空间 → 列表/详情 → 归档分类 → 从云端新建本地会话 → 全量核对）。
+- `node tests/test.mjs`：26/26 通过（对话提取过滤、指纹、URL 规范化、v4 导入种子、自建云端接口与令牌鉴权、Host 路由、实时推送、归档态传播、导入新建/复用工作区会话、全量核对、删除传播、非 owner 拒绝、DSH 0.4 认证服务键）。
+- `node tests/workbuddy.test.mjs`：10/10 通过（WorkBuddy 适配器：站点发现、KV 命名空间、分块压缩往返、归档时间保持、旧分块清理、专用表模式、错误密钥提示、分页与旧数据迁移）。
+- `node tests/workbuddy.host.test.mjs`：7/7 通过（Host 端到端：保存 WorkBuddy 地址 → 自动识别 → 实时会话写入命名空间 → 列表/详情 → 归档分类 → 从云端新建本地会话 → 全量核对 → 删除只影响本机副本）。
+- 对真实安装的 DSH `0.4.0-rc.1` 会话校验器（`validateSessionLog`）验证导入种子：典型对话、缺失/小数/负数/超大时间、仅助手回答三类快照全部通过。
 - 对真实站点 `https://你的应用.app.workbuddy.host` 的只读冒烟：能读到 `endpoint` + `publishableKey`，`qc_config` 表有 13 个质量追踪 key，`dsh_cloud_sync:*` 命名空间为空、写入前的 SELECT 正常。
 - 真实 DSH 桌面端里的界面渲染与「新建本地会话后继续提问」的完整闭环，需刷新页面后在客户端里确认。

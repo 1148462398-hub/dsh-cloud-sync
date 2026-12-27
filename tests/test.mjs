@@ -233,12 +233,15 @@ function makeFakeCtx() {
   const liveSessions = new Map()
   const stored = new Map()
   const workspaces = []
+  const environments = new Map()
+  const injectDeps = []
   const ctx = {
     logger: { info: () => {}, warn: console.warn },
     effect: fn => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
     on: (evt, fn) => { if (!listeners.has(evt)) listeners.set(evt, []); listeners.get(evt).push(fn); return () => {} },
     get: name => services[name],
     inject: (deps, cb) => {
+      injectDeps.push([...deps])
       // 对齐真实 DSH 的 ctx.inject：作用域上下文自身带所注入的服务（webServer / connection），effect 可链式调用并返回清理函数
       const scoped = {
         webServer: services.webServer,
@@ -259,18 +262,29 @@ function makeFakeCtx() {
     agents: { createFromData: async (data, opts) => { const ag = { id: data.header.id, header: data.header, events: data.seed }; liveSessions.set(ag.id, { session: { ...ag, snapshotEvents: () => ag.events, header: data.header } }); return { agent: { id: ag.id, header: data.header }, dispose: async () => {} } } },
     workspaceRegistry: {
       archivedSessionIds: [], list: () => workspaces,
+      environments: {
+        get: id => environments.has(id) ? { id, resources: [{ kind: 'dir', path: environments.get(id) }] } : undefined,
+        mainDirectory: id => {
+          const dir = environments.get(id)
+          if (!dir) throw new Error(`unknown environment ${id}`)
+          return dir
+        },
+      },
       async create(dir, title) {
         if (!fs.statSync(dir).isDirectory()) throw new Error('not a directory')
-        let existing = workspaces.find(w => path.resolve(w.path).toLowerCase() === path.resolve(dir).toLowerCase())
+        let existing = workspaces.find(w => path.resolve(environments.get(w.defaultEnvironmentId)).toLowerCase() === path.resolve(dir).toLowerCase())
         if (existing) return existing
-        const ws = { id: `ws-host-${workspaces.length}`, path: dir, title, sessionIds: [], async attachSession(id) { this.sessionIds.push(id) } }
+        const n = workspaces.length
+        const envId = `env-host-${n}`
+        environments.set(envId, dir)
+        const ws = { id: `ws-host-${n}`, defaultEnvironmentId: envId, title, sessionIds: [], async attachSession(id) { this.sessionIds.push(id) } }
         workspaces.unshift(ws)
         return ws
       },
     },
     workingDirectory: { defaultDirectory: tmpHome },
   }
-  return { ctx, listeners, routes, liveSessions, stored, workspaces, disposers, services }
+  return { ctx, listeners, routes, liveSessions, stored, workspaces, environments, injectDeps, disposers, services }
 }
 const fake = makeFakeCtx()
 const handle = plugin.apply(fake.ctx, { debounceMs: 60, reconcileMs: 600000, requestTimeoutMs: 5000, workspaceRoot: path.join(tmpHome, 'DSH-Workspaces'), deleteGraceMs: 80 })
@@ -306,6 +320,11 @@ await test('host: initial status unconfigured; config saved with normalized URL'
   assert.equal(bad.status, 400)
   const tested = await callRoute('/api/test', {})
   assert.equal(tested.body.ok, true)
+})
+
+await test('host: injects the 0.4 colon authentication key, not the legacy dotted key', () => {
+  assert.ok(fake.injectDeps.some(deps => deps.includes('connection:authentication')), 'injects connection:authentication')
+  assert.ok(!fake.injectDeps.some(deps => deps.includes('connection.authentication')), 'no legacy dotted key')
 })
 
 await test('host: live session events → PUT to cloud → visible in /api/cloud/sessions & detail', async () => {
@@ -349,9 +368,25 @@ await test('host: import creates a new local session with seeded events and atta
   assert.ok(conv.title.includes('云同步'))
   assert.equal(created.body.workspaceTitle, '测试机A'); assert.equal(created.body.workspaceAttached, true)
   const hostWorkspace = fake.workspaces.find(w => w.title === '测试机A')
-  assert.ok(hostWorkspace); assert.equal(path.basename(hostWorkspace.path), '测试机A')
-  assert.ok(fs.statSync(hostWorkspace.path).isDirectory()); assert.ok(hostWorkspace.sessionIds.includes(created.body.sessionId))
-  assert.equal(local.header.version, 4); assert.equal(local.header.cwd, hostWorkspace.path)
+  assert.ok(hostWorkspace); assert.equal('path' in hostWorkspace, false, '0.4 workspaces no longer carry path')
+  const hostDir = fake.services.workspaceRegistry.environments.mainDirectory(hostWorkspace.defaultEnvironmentId)
+  assert.equal(path.basename(hostDir), '测试机A')
+  assert.ok(fs.statSync(hostDir).isDirectory()); assert.ok(hostWorkspace.sessionIds.includes(created.body.sessionId))
+  assert.equal(local.header.version, 4); assert.equal(local.header.cwd, hostDir)
+  assert.equal(created.body.workspacePath, hostDir)
+})
+
+await test('host: repeated import reuses the host workspace main directory', async () => {
+  const before = fake.workspaces.length
+  const created = await callRoute('/api/import', { cloudSessionId: 'session-live-1' })
+  assert.equal(created.status, 200); assert.equal(created.body.ok, true)
+  assert.equal(fake.workspaces.length, before, 'existing workspace is reused')
+  const hostWorkspace = fake.workspaces.find(w => w.title === '测试机A')
+  const hostDir = fake.services.workspaceRegistry.environments.mainDirectory(hostWorkspace.defaultEnvironmentId)
+  assert.equal(created.body.workspaceId, hostWorkspace.id)
+  assert.equal(created.body.workspacePath, hostDir)
+  assert.ok(hostWorkspace.sessionIds.includes(created.body.sessionId))
+  assert.equal(fake.liveSessions.get(created.body.sessionId).session.header.cwd, hostDir)
 })
 
 await test('host: importing unknown session returns error', async () => {

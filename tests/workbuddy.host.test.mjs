@@ -62,7 +62,7 @@ const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-wbhost-'))
 process.env.DSH_HOME = tmpHome
 const plugin = await import('../index.js')
 
-const listeners = new Map(); const routes = new Map(); const liveSessions = new Map(); const workspaces = []; const disposers = []
+const listeners = new Map(); const routes = new Map(); const liveSessions = new Map(); const workspaces = []; const environments = new Map(); const disposers = []
 const services = {}
 const ctx = {
   logger: { info: () => {}, warn: console.warn },
@@ -74,7 +74,8 @@ const ctx = {
   webServer: { register: route => { routes.set(route.path, route); return () => routes.delete(route.path) } },
 }
 services.webServer = ctx.webServer
-const fakeWorkspace = { id: 'ws-1', path: tmpHome, title: 'mock-ws', sessionIds: [], async attachSession(id) { this.sessionIds.push(id) } }
+const fakeWorkspace = { id: 'ws-1', defaultEnvironmentId: 'env-ws-1', title: 'mock-ws', sessionIds: [], async attachSession(id) { this.sessionIds.push(id) } }
+environments.set('env-ws-1', tmpHome)
 workspaces.push(fakeWorkspace)
 const workspaceRoot = path.join(tmpHome, 'DSH-Workspaces')
 services.sessions = { list: () => [...liveSessions.values()].map(x => x.session), get: id => liveSessions.get(id)?.session }
@@ -83,11 +84,22 @@ services.sessionData = { create: async (header, opts) => ({ header, seed: opts.s
 services.agents = { createFromData: async (data) => { const id = data.header.id; const session = { id, header: data.header, snapshotEvents: () => data.seed }; liveSessions.set(id, { session }); return { agent: { id, header: data.header }, dispose: async () => {} } } }
 services.workspaceRegistry = {
   archivedSessionIds: [], list: () => workspaces, get: id => workspaces.find(w => w.id === id),
+  environments: {
+    get: id => environments.has(id) ? { id, resources: [{ kind: 'dir', path: environments.get(id) }] } : undefined,
+    mainDirectory: id => {
+      const dir = environments.get(id)
+      if (!dir) throw new Error(`unknown environment ${id}`)
+      return dir
+    },
+  },
   async create(dir, title) {
     if (!fs.statSync(dir).isDirectory()) throw new Error('not a directory')
-    let existing = workspaces.find(w => path.resolve(w.path).toLowerCase() === path.resolve(dir).toLowerCase())
+    let existing = workspaces.find(w => path.resolve(environments.get(w.defaultEnvironmentId)).toLowerCase() === path.resolve(dir).toLowerCase())
     if (existing) return existing
-    const ws = { id: `ws-host-${workspaces.length}`, path: dir, title, sessionIds: [], async attachSession(id) { this.sessionIds.push(id) } }
+    const n = workspaces.length
+    const envId = `env-host-${n}`
+    environments.set(envId, dir)
+    const ws = { id: `ws-host-${n}`, defaultEnvironmentId: envId, title, sessionIds: [], async attachSession(id) { this.sessionIds.push(id) } }
     workspaces.unshift(ws)
     return ws
   },
@@ -156,11 +168,14 @@ await test('import from WorkBuddy cloud creates a local session inside a workspa
   assert.equal(r.body.workspaceAttached, true)
   assert.equal(workspaces.length, before + 1, 'a dedicated host workspace was created')
   const hostWorkspace = workspaces.find(w => w.title === '测试机WB')
-  assert.ok(hostWorkspace); assert.equal(path.basename(hostWorkspace.path), '测试机WB'); assert.equal(path.dirname(hostWorkspace.path), workspaceRoot)
-  assert.ok(fs.statSync(hostWorkspace.path).isDirectory())
+  assert.ok(hostWorkspace); assert.equal('path' in hostWorkspace, false, '0.4 workspaces no longer carry path')
+  const hostDir = services.workspaceRegistry.environments.mainDirectory(hostWorkspace.defaultEnvironmentId)
+  assert.equal(path.basename(hostDir), '测试机WB'); assert.equal(path.dirname(hostDir), workspaceRoot)
+  assert.ok(fs.statSync(hostDir).isDirectory())
   const local = liveSessions.get(r.body.sessionId).session
   assert.deepEqual(local.snapshotEvents().filter(e => e.type === 'user/message' || e.type === 'assistant/message').map(e => e.data.message ? e.data.message.content[0].text : e.data.content[0].text), ['在 WorkBuddy 云端同步的第一问', '这是助手的回答，含代码：\n```js\nconsole.log(1)\n```'])
-  assert.equal(local.header.cwd, hostWorkspace.path)
+  assert.equal(local.header.cwd, hostDir)
+  assert.equal(r.body.workspacePath, hostDir)
   assert.ok(hostWorkspace.sessionIds.includes(r.body.sessionId))
   assert.ok(!fakeWorkspace.sessionIds.includes(r.body.sessionId), 'must not go into the default workspace')
 })
@@ -193,10 +208,11 @@ await test('same cloud session id from two computer names is grouped and importe
   assert.equal(imp.status, 200, JSON.stringify(imp.body)); assert.equal(imp.body.sourceHost, '第二台电脑'); assert.equal(imp.body.workspaceTitle, '第二台电脑'); assert.equal(imp.body.workspaceAttached, true)
   const wsOld = workspaces.find(w => w.title === '测试机WB'); const wsNew = workspaces.find(w => w.title === '第二台电脑')
   assert.ok(wsOld && wsNew && wsOld.id !== wsNew.id)
-  assert.equal(path.basename(wsNew.path), '第二台电脑'); assert.ok(fs.statSync(wsNew.path).isDirectory())
+  const wsNewDir = services.workspaceRegistry.environments.mainDirectory(wsNew.defaultEnvironmentId)
+  assert.equal(path.basename(wsNewDir), '第二台电脑'); assert.ok(fs.statSync(wsNewDir).isDirectory())
   assert.ok(wsNew.sessionIds.includes(imp.body.sessionId)); assert.ok(!wsOld.sessionIds.includes(imp.body.sessionId))
   const importedLocal = liveSessions.get(imp.body.sessionId).session
-  assert.equal(importedLocal.header.cwd, wsNew.path)
+  assert.equal(importedLocal.header.cwd, wsNewDir)
   assert.equal((await call('/api/status', undefined, 'GET')).body.sync.cloudSummary.hosts.length, 2)
 })
 

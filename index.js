@@ -42,6 +42,27 @@ function hostWorkspaceDirName(host) {
   if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(name)) name = `_${name}`
   return name.slice(0, 80)
 }
+/**
+ * DSH 0.4 起工作区不再保存 path，主目录改由它拥有的默认环境给出。
+ * 旧写法（workspace.path）保留为退路，便于诊断不完整的注册表实现。
+ */
+function workspaceMainDirectory(registry, workspace) {
+  if (!workspace) return undefined
+  try {
+    const environments = registry?.environments
+    if (environments && typeof environments.mainDirectory === 'function' && workspace.defaultEnvironmentId) {
+      const dir = environments.mainDirectory(workspace.defaultEnvironmentId)
+      if (typeof dir === 'string' && dir) return dir
+    }
+  } catch { /* 环境记录缺失时退回旧字段 / 调用方默认目录 */ }
+  return typeof workspace.path === 'string' ? workspace.path : undefined
+}
+function comparablePath(value) {
+  try {
+    const resolved = path.resolve(String(value))
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+  } catch { return String(value) }
+}
 
 /** 自建 cloud-server.mjs 的存储适配器（与 WorkBuddy 适配器同接口）。 */
 function createServerStore(baseUrl, token, timeoutMs) {
@@ -529,7 +550,9 @@ export function apply(ctx, config = {}) {
   ctx.on('session/disposed', (session) => { try { const id = session?.id ?? session?.header?.id; if (!id) return; if (dirty.has(id)) requestFlush(150); else scheduleReconcileSoon() } catch { /* ignore */ } })
   // DSH 没有单独的 session/deleted 事件；会话离开 live registry 后由持久层复查确认是否真的被本地删除。
   try { ctx.on('api-session/removed', () => { scheduleReconcileSoon() }) } catch { /* ignore */ }
-  for (const evt of ['workspace/session-archived', 'workspace/session-unarchived', 'workspace/archived', 'workspace/changed', 'workspace/session-attached', 'agent/created']) {
+  // DSH 0.4 的工作区事件：归档、将取消归档、永久删除。旧版 workspace/session-unarchived、
+  // workspace/archived、workspace/changed、workspace/session-attached 已不再派发。
+  for (const evt of ['workspace/session-archived', 'workspace/session-unarchiving', 'workspace/session-deleted', 'agent/created']) {
     try { ctx.on(evt, () => { scheduleReconcileSoon() }) } catch { /* ignore */ }
   }
   function scheduleReconcileSoon() {
@@ -568,7 +591,7 @@ export function apply(ctx, config = {}) {
     if (connScopeReady) return
     connScopeReady = true
     try {
-      ctx.inject(['connection', 'connection.authentication'], (child) => {
+      ctx.inject(['connection', 'connection:authentication'], (child) => {
         connScope = child
         return () => { if (connScope === child) connScope = null }
       })
@@ -785,20 +808,24 @@ export function apply(ctx, config = {}) {
         const hostDir = path.join(workspaceRoot, hostWorkspaceDirName(uploadHost))
         await fsp.mkdir(hostDir, { recursive: true })
         workspace = await registry.create(hostDir, uploadHost)
-        cwd = workspace.path
+        cwd = workspaceMainDirectory(registry, workspace) || hostDir
       } else {
         if (options.workspaceId && registry) workspace = registry.get?.(options.workspaceId)
         if (!workspace && registry?.list) {
           const list = registry.list()
           if (list.length > 0) {
             const cwdOfDefault = (() => { try { return ctx.get('workingDirectory')?.defaultDirectory } catch { return undefined } })()
-            workspace = list.find(w => cwdOfDefault && w.path === cwdOfDefault) ?? list[0]
+            const defaultKey = cwdOfDefault ? comparablePath(cwdOfDefault) : ''
+            workspace = list.find(w => {
+              const dir = workspaceMainDirectory(registry, w)
+              return !!dir && defaultKey !== '' && comparablePath(dir) === defaultKey
+            }) ?? list[0]
           }
         }
-        if (workspace) cwd = workspace.path
-        else {
+        cwd = workspaceMainDirectory(registry, workspace)
+        if (!cwd) {
           try { cwd = ctx.get('workingDirectory')?.defaultDirectory } catch { cwd = undefined }
-          cwd = cwd || (typeof options.cwd === 'string' && options.cwd) || process.cwd()
+          cwd = cwd || (typeof options.cwd === 'string' && path.isAbsolute(options.cwd) ? options.cwd : undefined) || process.cwd()
         }
       }
 
@@ -809,17 +836,19 @@ export function apply(ctx, config = {}) {
       for (const ev of events) if (ev.type === 'session/title') ev.data = { ...ev.data, title }
 
       const data = await sessionData.create(header, { seed: events })
-      let handle
-      try { handle = await agents.createFromData(data, { mode: 'create' }) } catch (error) { try { await data.close?.() } catch { /* ignore */ } throw error }
+      // 0.4 起 createFromData 在进入时就接管 data（失败也会负责关闭），不再传 mode；
+      // 若不再调用它，调用方才需要自行关闭 data。
+      const handle = await agents.createFromData(data)
       let workspaceAttached = false
       if (workspace) {
         try { await workspace.attachSession(handle.agent.id); workspaceAttached = true } catch (error) { log(`新会话已创建，但挂入工作区「${uploadHost}」失败：${safeMessage(error)}`) }
       }
       try { await handle.dispose?.() } catch { /* ignore */ }
-      await rememberImport(cloudId, handle.agent.id, title, uploadHost, workspace?.id, workspace?.path).catch(() => {})
+      const workspacePath = workspace ? cwd : undefined
+      await rememberImport(cloudId, handle.agent.id, title, uploadHost, workspace?.id, workspacePath).catch(() => {})
       try { pushedFp.set(handle.agent.id, fingerprintOf({ title, messages: snapshot.messages })); pushedArchived.set(handle.agent.id, false) } catch { /* ignore */ }
       log(`已从云端导入会话「${sourceTitle}」（来自 ${uploadHost}）→ 本地会话 ${handle.agent.id}，工作区「${workspace?.title || uploadHost}」`)
-      return { sessionId: handle.agent.id, title, workspaceId: workspace?.id, workspaceTitle: workspace?.title || uploadHost, workspacePath: workspace?.path, workspaceAttached, sourceHost: uploadHost, messageCount: snapshot.messages.length }
+      return { sessionId: handle.agent.id, title, workspaceId: workspace?.id, workspaceTitle: workspace?.title || uploadHost, workspacePath, workspaceAttached, sourceHost: uploadHost, messageCount: snapshot.messages.length }
     })()
     importing.set(cloudId, work)
     try { return await work } finally { importing.delete(cloudId) }

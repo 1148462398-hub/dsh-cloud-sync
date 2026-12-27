@@ -4,6 +4,13 @@
 
 支持两种云端：**WorkBuddy 云服务站点**（如 `https://你的应用.app.workbuddy.host`，发布密钥从站点 cloud.js 自动读取）和 **自建 cloud-server.mjs**（包内附带，零依赖）。地址输入、连接状态、云端会话列表都在插件自己的面板里，不占用侧边栏左下角。
 
+## 兼容性
+
+- 适配 DSH `0.4.0-rc.1`（`engines.dsh: ^0.4.0-rc.1`）。
+- 工作区目录改从默认环境读取（`defaultEnvironmentId` + `environments.mainDirectory`），不再读取已移除的 `Workspace.path`。
+- 关联服务键名使用 `connection:authentication`；归档/删除监听改用 `workspace/session-archived`、`workspace/session-unarchiving`、`workspace/session-deleted`。
+- 导入 Agent 使用 `agents.createFromData(data)`（不再传已废弃的 `mode`）；导入种子的事件时间与 `createdAt` 会规整为非负安全整数，以通过 DSH 0.4 的会话校验。
+
 ## 组成
 
 | 部分 | 位置 | 说明 |
@@ -106,12 +113,12 @@ node server/cloud-server.mjs
 ## 六、测试
 
 ```bash
-node tests/test.mjs              # 自建云端 + Host 24 项
+node tests/test.mjs              # 自建云端 + Host 26 项
 node tests/workbuddy.test.mjs    # WorkBuddy 适配器 10 项
 node tests/workbuddy.host.test.mjs  # Host×WorkBuddy 端到端 7 项
 ```
 
-覆盖：对话提取过滤规则、指纹、URL 规范化、v4 导入种子结构、只同步用户主会话（排除子代理与计划任务）、云端服务全部接口与鉴权、Host 插件（假 ctx）的路由注册、实时事件推送、归档态传播、云端导入新建本地会话并放入上传电脑名的工作区、按电脑名分区存储、旧数据兼容迁移、超过 1000 条分页、本地删除自动删除本机云副本且不影响其它电脑、非 owner 拒绝。当前 WorkBuddy 适配器 10/10、WorkBuddy×Host 7/7、综合套件 24/24 全部通过。
+覆盖：对话提取过滤规则、指纹、URL 规范化、v4 导入种子结构、只同步用户主会话（排除子代理与计划任务）、云端服务全部接口与鉴权、Host 插件（假 ctx）的路由注册、实时事件推送、归档态传播、云端导入新建本地会话并放入上传电脑名的工作区（含复用同一工作区主目录）、按电脑名分区存储、旧数据兼容迁移、超过 1000 条分页、本地删除自动删除本机云副本且不影响其它电脑、非 owner 拒绝。当前 WorkBuddy 适配器 10/10、WorkBuddy×Host 7/7、综合套件 26/26 全部通过。
 
 ## 七、已知边界
 

@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-cloud-sync",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "type": "module",
   "description": "云同步会话：实时把本机会话同步到云端，按电脑名分开存储并分组展示；从另一台电脑的会话新建本地对话时，自动创建以上传电脑名命名的工作区继续对话。",
   "main": "./index.js",
@@ -36,7 +36,7 @@
   },
   "license": "MIT",
   "engines": {
-    "dsh": "^0.3.0-rc.5"
+    "dsh": "^0.4.0-rc.1"
   },
   "keywords": [
     "deepseek-harness",

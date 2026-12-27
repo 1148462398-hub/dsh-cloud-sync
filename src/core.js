@@ -247,6 +247,12 @@ export function friendlyNetworkError(error, timeoutMs = 15000) {
 export function buildImportSeed(snapshot, options = {}) {
   const now = options.now ?? Date.now()
   const newId = () => options.newId ? options.newId() : crypto.randomUUID()
+  // 0.4 的会话校验要求事件 time 与 header.createdAt 是非负安全整数；云端来的时间可能缺失或带小数。
+  const normalizeTime = (value, fallback = 0) => {
+    const number = typeof value === 'number' ? value : Number(value)
+    if (!Number.isFinite(number) || number < 0) return fallback
+    return Math.min(Math.floor(number), Number.MAX_SAFE_INTEGER)
+  }
   const messages = Array.isArray(snapshot?.messages) ? snapshot.messages.filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string') : []
   const events = []
   let time = 0
@@ -258,7 +264,7 @@ export function buildImportSeed(snapshot, options = {}) {
   // 把消息切成 turns：每条 user 开启新 turn；其后的 assistant 归入该 turn（多段 = 多 step）
   const turns = []
   for (const m of messages) {
-    const at = Number.isFinite(m.time) && m.time > 0 ? m.time : time
+    const at = Number.isFinite(m.time) && m.time > 0 ? normalizeTime(m.time, time) : time
     time = Math.max(time, at)
     if (m.role === 'user') {
       turns.push({ user: m, replies: [] })
@@ -282,7 +288,7 @@ export function buildImportSeed(snapshot, options = {}) {
       }, { surfaceOp: 'append' })
     }
     if (turn.user) {
-      time = Math.max(time, Number.isFinite(turn.user.time) ? turn.user.time : time)
+      time = Math.max(time, normalizeTime(turn.user.time, time))
       push('user/message', {
         id: newId(), role: 'user', content: [{ type: 'text', text: turn.user.text }], source: { kind: 'user' },
       }, { surfaceOp: 'append' })
@@ -293,7 +299,7 @@ export function buildImportSeed(snapshot, options = {}) {
         push('step/start', { turn: turnNo, step })
       }
       const reply = turn.replies[i]
-      time = Math.max(time, Number.isFinite(reply.time) ? reply.time : time)
+      time = Math.max(time, normalizeTime(reply.time, time))
       push('assistant/message', {
         turn: turnNo, step,
         message: {
@@ -307,7 +313,7 @@ export function buildImportSeed(snapshot, options = {}) {
     push('turn/end', { turn: turnNo, reason: { kind: 'completed' } })
     if (turnNo === 1 && title) push('session/title', { title, messageSeqs: [], source: { kind: 'user' } })
   }
-  const createdAt = events[0]?.time || now
+  const createdAt = events[0]?.time > 0 ? events[0].time : normalizeTime(now, 0)
   const header = {
     version: SESSION_FORMAT_VERSION,
     id: options.sessionId || `session-${newId()}`,
